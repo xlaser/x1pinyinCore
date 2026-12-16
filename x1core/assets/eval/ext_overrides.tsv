@@ -1,0 +1,35 @@
+# 扩充评测集人工修正的拼音
+# 列：句子 / 拼音 / 原因。重注音时以本表为准，不覆盖。
+#
+# 为什么需要它：评测集的拼音由注音器生成，注音器对不成词的组合没有上下文消歧，词库里的
+# 组合片段又带着机械拼出来的错音（转了 zhuai le、扎紧 za jin、名都 ming du）。这些句子的
+# 拼音是人逐句核对的，注音器还会注错，所以单独列出。
+#
+# 「打的」「上一项目的梁子」两处真歧义也在这里给了正确读音。
+不想当将军的士兵不是好士兵	buxiangdangjiangjundeshibingbushihaoshibing	的 de；「的士」是误切
+林肯签署了解放黑人奴隶宣言	linkenqianshulejiefangheirennulixuanyan	了 le；「了解」是误切
+飞流直下三千尺疑是银河落九天	feiliuzhixiasanqianchiyishiyinheluojiutian	尺 chǐ
+文化有了新传人	wenhuayoulexinchuanren	传人 chuán rén
+救援人员徒手刨开碎石	jiuyuanrenyuantushoupaokaisuishi	刨开 páo kāi
+银行门口的石狮蹲了多年	yinhangmenkoudeshishidunleduonian	蹲 dūn
+阳台上的多肉晒足了太阳	yangtaishangdeduoroushaizuletaiyang	足 zú
+上一项目的梁子该解了	shangyixiangmudeliangzigaijiele	项目的 xiàng mù de
+书面的报告明天补给您	shumiandebaogaomingtianbugeinin	给 gěi；「补给」是误切
+感谢团队帮我扛了这两天	ganxietuanduibangwokanglezheliangtian	扛 káng
+等你的确认我才好订场地	dengnidequerenwocaihaodingchangdi	的 de；「的确」是误切
+调休单的提交时间到月底	tiaoxiudandetijiaoshijiandaoyuedi	单 dān
+司机绕开了断桥	sijiraokaileduanqiao	了 le；「了断」是误切
+他的椅子换成了硬面的	tadeyizihuanchengleyingmiande	面的 miàn de
+包装上的村子名都亮了	baozhuangshangdecunzimingdouliangle	都 dōu；「名都」是误切
+改约到下周三	gaiyuedaoxiazhousan	约 yuē
+渔夫把浮子扎紧	yufubafuzizhajin	扎紧 zhā jǐn
+烤红薯的炉子在街角转了二十年	kaohongshudeluzizaijiejiaozhuanleershinian	转 zhuàn
+绣娘把绷子扎紧	xiuniangbabengzizhajin	扎紧 zhā jǐn
+绣娘把花样拓好	xiuniangbahuayangtahao	拓 tà
+铁匠打的花纹是莲花的	tiejiangdadehuawenshilianhuade	打的 dǎ de
+长龙在小巷里转了三圈	changlongzaixiaoxianglizhuanlesanquan	转 zhuàn
+小狗无辜地眨着眼	xiaogouwugudezhazheyan	着 zhe；「着眼」是误切
+海姆立克法也得学	haimulikefayedexue	姆 mǔ
+家里水管爆了得回去处理	jialishuiguanbaoledeihuiquchuli	得 děi
+谁知盘中餐粒粒皆辛苦	shuizhipanzhongcanlilijiexinku	诗文读 shuí
+我知道亲戚群里转的文章	wozhidaoqinqiqunlizhuandewenzhang	转 zhuǎn

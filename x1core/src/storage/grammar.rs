@@ -5,6 +5,9 @@
 //! - `x1pos_trans`：粗类词性转移计数（将来语法模型用）；
 //! - `x1func_ctx`：的/地/得 上下文计数（函数词消歧的第一消费面）。
 //!
+//! 另有 `x1de_ctx`：的/地/得 槽的词级回退上下文，
+//! 由离线构建脚本生成；表缺失时引擎回退 `x1func_ctx`。
+//!
 //! 与 `x1dict_words` 解耦：不改变 arena/词典编译缓存布局；用户库同步走
 //! `sync_x1dict_from_builtin`（只读种子表覆盖，幂等）。
 
@@ -56,6 +59,28 @@ impl Storage {
                  func  TEXT PRIMARY KEY,
                  grp   TEXT NOT NULL,
                  total INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS x1de_ctx (
+                 level INTEGER NOT NULL,
+                 k1    TEXT NOT NULL,
+                 k2    TEXT NOT NULL,
+                 de    INTEGER NOT NULL,
+                 di    INTEGER NOT NULL,
+                 de2   INTEGER NOT NULL,
+                 PRIMARY KEY (level, k1, k2)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS x1pattern (
+                 name    TEXT PRIMARY KEY,
+                 seq     TEXT NOT NULL,
+                 comp    INTEGER NOT NULL,
+                 bonus   INTEGER NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 note    TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS x1pattern_set (
+                 set_name TEXT NOT NULL,
+                 word     TEXT NOT NULL,
+                 PRIMARY KEY (set_name, word)
              );",
         )
     }
@@ -81,8 +106,9 @@ impl Storage {
     ///
     /// 不物化中间 `Vec<(String, ...)>`（81k 行会制造 16 万个短字符串，释放后
     /// 仍被 malloc 攥成空闲页）；调用方直接构建紧凑表。
-    /// 刻意不读 `pos_counts`（81k 行的长字符串，启动解码/分配大头；
-    /// 当前运行时只用 dominant 粗类，分布留作将来语法模型从 DB 重读）。
+    /// 不读 `pos_counts`（启动解码/分配大头）：运行时只用 dominant 粗类。
+    /// 种子只对粗类多位的词保留 `pos_counts`（离线构建脚本同口径，约 55 行），
+    /// 单粗类词的分布串不入库；需要全量分布时重跑构建脚本从语料重建。
     pub(crate) fn for_each_pos_entry<F>(&self, mut f: F) -> rusqlite::Result<()>
     where
         F: FnMut(&str, u16, &str),
@@ -235,6 +261,43 @@ impl Storage {
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 c.clamp(0, u32::MAX as i64) as u32,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 的/地/得 槽词级上下文（`x1de_ctx`）：`(level, k1, k2, 的, 地, 得)`。
+    /// 由离线构建脚本生成并随种子分发；只读派生数据，不参与
+    /// 失效协议。表缺失（老库）返回空——引擎回退旧的 `x1func_ctx` 模型。
+    pub(crate) fn load_de_ctx(&self) -> rusqlite::Result<Vec<(u8, String, String, u32, u32, u32)>> {
+        let exists: bool = self.dict.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='x1de_ctx')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .dict
+            .prepare("SELECT level, k1, k2, de, di, de2 FROM x1de_ctx ORDER BY level, k1, k2")?;
+        let rows = stmt.query_map([], |row| {
+            let count = |i: usize| {
+                row.get::<_, i64>(i)
+                    .map(|c| c.clamp(0, u32::MAX as i64) as u32)
+            };
+            let level = row.get::<_, i64>(0)?.clamp(0, 255) as u8;
+            Ok((
+                level,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                count(3)?,
+                count(4)?,
+                count(5)?,
             ))
         })?;
         let mut out = Vec::new();

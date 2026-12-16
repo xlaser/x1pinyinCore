@@ -738,6 +738,23 @@ impl crate::engine::Engine {
                     }
                     picks
                 };
+                // 词格诊断探针（仅测试构建，tests_gap_diag 消费；开关常关）：
+                // 记录本段 (i,k) 全部候选及是否入选 picks，供 SEG 断点归因。
+                #[cfg(test)]
+                if self.diag_lattice_on.get() {
+                    let picked: Vec<&str> = picks.iter().map(|p| p.text.as_ref()).collect();
+                    let rows: Vec<(String, bool, bool)> = cands
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.text.to_string(),
+                                c.is_primary,
+                                picked.contains(&c.text.as_ref()),
+                            )
+                        })
+                        .collect();
+                    self.diag_lattice.borrow_mut().push((i, k, rows));
+                }
 
                 // ── 长程语境证据 ──────────────────────────
                 //
@@ -893,6 +910,23 @@ impl crate::engine::Engine {
                             0
                         };
 
+                        // 组词规则：框架命中时补回结构分并加证据分。
+                        // 只在全拼下生效（简拼是逐字自造词意图，框架证据是噪音）。
+                        // 命中同时免除本步「无搭配」扣分；补偿量 = comp × 单字词数 + bonus。
+                        let (collocation_penalty, rule_adjust) =
+                            if !is_initial_mode && self.pattern_enabled() {
+                                match self.grammar.pattern_adjust(
+                                    prev2_word.as_deref(),
+                                    prev1_word.as_deref(),
+                                    &pick.text,
+                                ) {
+                                    Some(adj) => (0, adj),
+                                    None => (collocation_penalty, 0),
+                                }
+                            } else {
+                                (collocation_penalty, 0)
+                            };
+
                         // 长程语境证据（仅真歧义段非空）：本边读法必须明显强于
                         // 最强对手才算数（正增量、有上限），零证据时恒 0。
                         let longrange_bonus = if longrange.is_empty() {
@@ -920,6 +954,7 @@ impl crate::engine::Engine {
 
                         let seg_score = lm_score + recent_bonus + word_adjust - path_single_penalty
                             + collocation_penalty
+                            + rule_adjust
                             + longrange_bonus;
                         let total = *prev_score + seg_score;
 
@@ -934,6 +969,73 @@ impl crate::engine::Engine {
                             back_pos: i,
                             back_idx: *pred_idx,
                         });
+                    }
+                }
+
+                // 句末语气词加分：末位的全部段边入图之后、剪枝之前
+                // 统一施加。必须等到这一刻——吸收守卫要看「加分前的最优路径」有没有把
+                // 末音节吸进整词（小|妈妈、秃子|尾巴），对手守卫要对「了|吗」与「了吗」
+                // 两种切分给出同一个判定。只在全拼、无悬尾时成立：简拼末字母可以是任何
+                // 同声母字，悬尾时末段不一定是词尾。
+                if next == n
+                    && i == n - 1
+                    && !is_initial_mode
+                    && !has_partial_tail
+                    && self.sfp_enabled.get()
+                {
+                    let particle_tail = |t: &str| {
+                        t.chars()
+                            .next_back()
+                            .is_some_and(crate::lm::is_sfp_particle)
+                    };
+                    if best[n]
+                        .iter()
+                        .any(|node| node.last_word.as_deref().is_some_and(particle_tail))
+                    {
+                        // 吸收守卫：加分前的最优路径以多字段收尾且末字不是语气词
+                        // → 末音节已被整词吸收，不加分（保持原输出）。
+                        let absorbing = best[n].iter().max_by_key(|x| x.score).is_some_and(|top| {
+                            top.last_k >= 2 && !top.last_word.as_deref().is_some_and(particle_tail)
+                        });
+                        if !absorbing {
+                            let last_syl_cands = query_seg(&syllables[n - 1..n], true);
+                            let rivals: Vec<&str> = last_syl_cands
+                                .iter()
+                                .filter(|c| c.text.chars().count() == 1)
+                                .map(|c| c.text.as_ref())
+                                .collect();
+                            // 单字段收尾的锚词：该位置上前缀分最高路径的末词。
+                            let prefix_anchor = preds_i
+                                .iter()
+                                .max_by_key(|(_, _, _, s)| *s)
+                                .and_then(|(_, w, _, _)| w.as_deref());
+                            for node in best[n].iter_mut() {
+                                let Some(word) = node.last_word.as_deref() else {
+                                    continue;
+                                };
+                                let Some((idx, _)) = word.char_indices().next_back() else {
+                                    continue;
+                                };
+                                let particle = &word[idx..];
+                                if !particle_tail(particle) {
+                                    continue;
+                                }
+                                // 多字段以语气词收尾：锚词取段内语气词之前的部分
+                                // （了吗 → 了），与「了|吗」逐字切分同锚；单字段收尾取
+                                // 前缀锚词。
+                                let anchor = if idx > 0 {
+                                    &word[..idx]
+                                } else {
+                                    prefix_anchor.unwrap_or("")
+                                };
+                                let bonus = self.final_slot_bonus(
+                                    anchor,
+                                    particle,
+                                    rivals.iter().copied().filter(|r| *r != particle),
+                                );
+                                node.score += bonus;
+                            }
+                        }
                     }
                 }
 
@@ -1165,24 +1267,40 @@ impl crate::engine::Engine {
                     + self.grammar_ab_pos_delta(&path.0)
                     + self.grammar.path_word_ctx_delta(&path.0);
                 path.4 += delta;
-                if let Some(idx) = self.grammar.di_variant_index(&path.0) {
-                    let mut words = path.0.clone();
-                    words[idx] = "地".to_string();
-                    let mut freqs = path.5.clone();
-                    freqs[idx] = self.dict.freq_for_text("地").unwrap_or(freqs[idx]);
-                    let max_freq = freqs.iter().copied().max().unwrap_or(path.3);
-                    let variant_score = base_score
-                        + self.grammar.path_delta(&words)
-                        + self.grammar_ab_pos_delta(&words)
-                        + self.grammar.path_word_ctx_delta(&words);
-                    variants.push((
-                        words,
-                        path.1.clone(),
-                        path.2,
-                        max_freq,
-                        variant_score,
-                        freqs,
-                    ));
+                // 的/地/得 槽变体（的→地 扩成三读法）：从存活路径派生、
+                // 继承同一路径分，三个读法在同一把尺下比较。词频低的「得/地」路径
+                // 常在 DP 剪枝时就没了，这里是它们进入比较的唯一入口。
+                let de_alts = self.grammar.de_variant_list(&path.0);
+                if !de_alts.is_empty() {
+                    let mut de_variant = |changes: &[(usize, &'static str)]| {
+                        let mut words = path.0.clone();
+                        let mut freqs = path.5.clone();
+                        for &(idx, alt) in changes {
+                            words[idx] = alt.to_string();
+                            freqs[idx] = self.dict.freq_for_text(alt).unwrap_or(freqs[idx]);
+                        }
+                        let max_freq = freqs.iter().copied().max().unwrap_or(path.3);
+                        let variant_score = base_score
+                            + self.grammar.path_delta(&words)
+                            + self.grammar_ab_pos_delta(&words)
+                            + self.grammar.path_word_ctx_delta(&words);
+                        variants.push((
+                            words,
+                            path.1.clone(),
+                            path.2,
+                            max_freq,
+                            variant_score,
+                            freqs,
+                        ));
+                    };
+                    // 每处单独改：只错一处的句子拿到正确读法。
+                    for change in &de_alts {
+                        de_variant(core::slice::from_ref(change));
+                    }
+                    // 多处同错时逐处改的变体各自仍错一处，补一个全改的。
+                    if de_alts.len() >= 2 {
+                        de_variant(&de_alts);
+                    }
                 }
                 // 同音词级变体（在/再、做/作、那/哪……）：目标词在词级上下文
                 // 下显著应换成组内另一词时生成；词频取替换词真实 freq。
@@ -1378,8 +1496,16 @@ impl crate::engine::Engine {
         let mut result: Vec<Candidate> = Vec::new();
         // 第一绿词的路径分（用于第二绿词门槛判定，按下文循环首次 push 后填入）。
         let mut first_path_score: Option<i32> = None;
+        // 用户拉黑的句子不占绿词名额：它只在
+        // 最优路径恰好是用户删过的句子时出现，旧实现照样占掉 max_green 的名额，再由
+        // 插入处降到末尾——每页只出 1 条时第二优的正确句子根本没产出，这个输入下一个
+        // 绿词都没有（实测 zuotubiaozhu：用户删过「做图标注」，搭配计数变化后它成了最优，
+        // 「作图标注」随之消失）。现在：拉黑的句子不计数、不受第二绿词门槛约束，照样
+        // 产出（插入处降到末尾保可达），上限 max_green 条防候选膨胀。
+        let mut taken = 0usize;
+        let mut demoted = 0usize;
         for (words, pinyin_parts, _wc, max_freq, path_score, _fs) in all_paths {
-            if result.len() >= max_green {
+            if taken >= max_green {
                 break;
             }
             // 第二绿词门槛（动态阈值 + 采纳率学习）：
@@ -1390,7 +1516,7 @@ impl crate::engine::Engine {
             //（wohaoxiangchifan 实证：-1 vs -3 的合理双候选被硬筛）。最低 4 分 ≈
             // 1.3 bit ≈ 词频差 2.5 倍——弱先验场景两个都合理的句子应同时可见，
             // 用户选一次即由行为数据收敛。
-            if !result.is_empty() {
+            if taken > 0 {
                 if let Some(first) = first_path_score {
                     let ratio = self.green_accept.threshold_ratio(first);
                     let tolerance = ((first.unsigned_abs() as f64 * (1.0 - ratio)) as i32).max(4);
@@ -1403,10 +1529,19 @@ impl crate::engine::Engine {
             if sentence.is_empty() || seen_texts.contains(&sentence) {
                 continue;
             }
-            seen_texts.insert(sentence.clone());
-            if result.is_empty() {
-                first_path_score = Some(path_score);
+            let removed = self.removed_texts.contains(&sentence);
+            if removed {
+                if demoted >= max_green {
+                    continue;
+                }
+                demoted += 1;
+            } else {
+                if taken == 0 {
+                    first_path_score = Some(path_score);
+                }
+                taken += 1;
             }
+            seen_texts.insert(sentence.clone());
             result.push(Candidate {
                 text: sentence.into(),
                 base_freq: max_freq,
@@ -1421,7 +1556,12 @@ impl crate::engine::Engine {
                 sentence_score: path_score,
             });
         }
-        (result, paths)
+        // 拉黑的句子挪到末尾（各自顺序不变）：调用方把第一条当「最优绿词」。
+        let (mut live, dead): (Vec<Candidate>, Vec<Candidate>) = result
+            .into_iter()
+            .partition(|c| !self.removed_texts.contains(c.text.as_ref()));
+        live.extend(dead);
+        (live, paths)
     }
 }
 

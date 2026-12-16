@@ -628,3 +628,81 @@ fn migrate_survives_leftover_new_table() {
     drop(storage);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// ④ 用户表清单补漏：旧单库迁到双库时，
+/// `user_english_counts`、`competition`、`competition_totals` 的数据必须跟着走。
+/// 此前 `USER_TABLES` 只有 9 张，这三张不在清单里，迁移时被漏下。
+#[test]
+fn test_split_migration_carries_competition_tables() {
+    let dir = temp_dir("migrate_comp");
+    let legacy = dir.join("x1pinyin.db");
+    let user_db = dir.join("user.db");
+
+    {
+        let old = Storage::open(&legacy).unwrap();
+        old.conn()
+            .execute(
+                "INSERT INTO competition (layer, ctx, word, selects) VALUES (1, 'de', '的', 5)",
+                [],
+            )
+            .unwrap();
+        old.conn()
+            .execute(
+                "INSERT INTO competition_totals (layer, ctx, total) VALUES (1, 'de', 9)",
+                [],
+            )
+            .unwrap();
+        old.conn()
+            .execute(
+                "INSERT INTO user_english_counts (word, count, updated_at) VALUES ('hello', 3, 1)",
+                [],
+            )
+            .unwrap();
+    }
+
+    let rep = Storage::migrate_split_user_db_if_needed(&user_db, &legacy)
+        .unwrap()
+        .expect("应执行迁移");
+
+    for t in ["competition", "competition_totals", "user_english_counts"] {
+        assert_eq!(count(&user_db, t), 1, "{t} 应随用户库迁移");
+        assert!(
+            rep.tables.iter().any(|(name, n)| *name == t && *n == 1),
+            "迁移报告应列出 {t}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// ⑤ 种子复制成系统库时，用户表清单里的表一张不留（含补漏的三张与学习成果层新增的两张）。
+#[test]
+fn test_ensure_dict_db_strips_every_user_table() {
+    let dir = temp_dir("strip");
+    // 种子副本用合并模式现造：带齐全部表（不碰仓库种子）
+    let seed = dir.join("seed.db");
+    {
+        let _s = Storage::open(&seed).unwrap();
+    }
+    let dict_db = dir.join("dict.db");
+    assert!(
+        crate::storage::split::ensure_dict_db(&dict_db, &seed).unwrap(),
+        "首次应执行复制"
+    );
+
+    // 先点名本次要补进清单的五张（否则遍历旧清单的断言恒真，抓不住问题）
+    for t in [
+        "user_english_counts",
+        "competition",
+        "competition_totals",
+        "user_x1dict_edits",
+        "learning_spreaded",
+    ] {
+        assert!(!table_exists(&dict_db, t), "dict.db 不应残留 {t}");
+    }
+    for t in crate::storage::split::USER_TABLES {
+        assert!(!table_exists(&dict_db, t), "dict.db 不应残留 {t}");
+    }
+    // 八张学习专表留在 dict.db 里：不在用户表清单内，引擎不读，无害
+    assert!(table_exists(&dict_db, "learn_user_counts"));
+    let _ = fs::remove_dir_all(&dir);
+}

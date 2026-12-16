@@ -294,14 +294,18 @@ impl crate::storage::Storage {
         let rows = self.load_seed_bigram_counts()?;
         let t = crate::freq::BigramCsrTable::from_entries(rows);
         if let (Some(h), Some(p)) = (hash, cache_path) {
-            let tmp = p.with_extension("bin.tmp");
-            if std::fs::write(&tmp, t.to_cache_bytes(&h)).is_ok() {
-                // Windows 的 rename 不覆盖已存在目标：先删后改名（缓存可重建，
-                // 崩在删后改名前只是下次启动重建，无正确性影响）。
-                let _ = std::fs::remove_file(&p);
-                let _ = std::fs::rename(&tmp, &p);
-            } else {
-                let _ = std::fs::remove_file(&tmp);
+            // to_cache_bytes 溢出返 None（X1SBC002 u8/u32 守卫）→ 跳缓存写入，
+            // 下次启动 SQL 重建（自愈），不影响正确性。
+            if let Some(cb) = t.to_cache_bytes(&h) {
+                let tmp = p.with_extension("bin.tmp");
+                if std::fs::write(&tmp, cb).is_ok() {
+                    // Windows 的 rename 不覆盖已存在目标：先删后改名（缓存可重建，
+                    // 崩在删后改名前只是下次启动重建，无正确性影响）。
+                    let _ = std::fs::remove_file(&p);
+                    let _ = std::fs::rename(&tmp, &p);
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
         }
         Ok(t)

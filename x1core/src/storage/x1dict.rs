@@ -476,6 +476,96 @@ impl crate::storage::Storage {
                 v
             }
         };
+        let builtin_de_ctx: Vec<(i64, String, String, i64, i64, i64)> = {
+            let exists: bool = builtin_storage
+                .dict
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='x1de_ctx')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if !exists {
+                Vec::new()
+            } else {
+                let mut stmt = builtin_storage
+                    .conn()
+                    .prepare("SELECT level, k1, k2, de, di, de2 FROM x1de_ctx")?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r?);
+                }
+                v
+            }
+        };
+        // 可泛化组词规则表：两张表都随种子分发；builtin 缺表 → 空。
+        let builtin_pattern: Vec<(String, String, i64, i64, i64)> = {
+            let exists: bool = builtin_storage
+                .dict
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='x1pattern')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if !exists {
+                Vec::new()
+            } else {
+                let mut stmt = builtin_storage.conn().prepare(
+                    "SELECT name, seq, comp, bonus, enabled FROM x1pattern ORDER BY name",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r?);
+                }
+                v
+            }
+        };
+        let builtin_pattern_set: Vec<(String, String)> = {
+            let exists: bool = builtin_storage
+                .dict
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='x1pattern_set')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if !exists {
+                Vec::new()
+            } else {
+                let mut stmt = builtin_storage
+                    .conn()
+                    .prepare("SELECT set_name, word FROM x1pattern_set")?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r?);
+                }
+                v
+            }
+        };
+
         let builtin_pos_seq: Vec<(String, i64)> = {
             let exists: bool = builtin_storage
                 .dict
@@ -683,6 +773,50 @@ impl crate::storage::Storage {
                 )?;
                 for (a, b, c) in &builtin_colloc {
                     ins.execute(rusqlite::params![a, b, c])?;
+                }
+            }
+            tx.commit()?;
+        }
+        if !builtin_de_ctx.is_empty() {
+            self.ensure_grammar_tables()?;
+            let tx = self.dict.transaction()?;
+            {
+                tx.execute("DELETE FROM x1de_ctx", [])?;
+                let mut ins = tx.prepare(
+                    "INSERT OR REPLACE INTO x1de_ctx (level, k1, k2, de, di, de2)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for (lv, k1, k2, de, di, de2) in &builtin_de_ctx {
+                    ins.execute(rusqlite::params![lv, k1, k2, de, di, de2])?;
+                }
+            }
+            tx.commit()?;
+        }
+        if !builtin_pattern.is_empty() {
+            self.ensure_grammar_tables()?;
+            let tx = self.dict.transaction()?;
+            {
+                tx.execute("DELETE FROM x1pattern", [])?;
+                let mut ins = tx.prepare(
+                    "INSERT OR REPLACE INTO x1pattern (name, seq, comp, bonus, enabled)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for (n, seq, c, b, e) in &builtin_pattern {
+                    ins.execute(rusqlite::params![n, seq, c, b, e])?;
+                }
+            }
+            tx.commit()?;
+        }
+        if !builtin_pattern_set.is_empty() {
+            self.ensure_grammar_tables()?;
+            let tx = self.dict.transaction()?;
+            {
+                tx.execute("DELETE FROM x1pattern_set", [])?;
+                let mut ins = tx.prepare(
+                    "INSERT OR REPLACE INTO x1pattern_set (set_name, word) VALUES (?1, ?2)",
+                )?;
+                for (n, w) in &builtin_pattern_set {
+                    ins.execute(rusqlite::params![n, w])?;
                 }
             }
             tx.commit()?;
@@ -896,6 +1030,37 @@ impl crate::storage::Storage {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// 批量写入 **用户侧** db_meta 键值（落盘写放大优化）。
+    ///
+    /// 一次落盘里的多个键写进**同一个事务**，且值未变的键跳过。此前 `flush`
+    /// 逐键调 [`set_user_meta`](Self::set_user_meta)（各开一个 autocommit 事务）——
+    /// WAL 模式下每个事务都把 `db_meta` 所在页整页重写一遍，三个键 = 同一页写
+    /// 三遍（副本实测每次落盘多出 2 帧 ≈ 8KB）。事务内先读后比，读不产生预写
+    /// 日志；全部未变时事务里没有任何写入，SQLite 不会落预写日志。
+    ///
+    /// 返回实际写入的行数（0 = 全部键的值都没变；守护测试据此断言零写入）。
+    pub fn set_user_metas(&mut self, entries: &[(&str, &str)]) -> rusqlite::Result<usize> {
+        let mut written = 0usize;
+        let tx = self.user_mut().transaction()?;
+        {
+            let mut get = tx.prepare("SELECT value FROM db_meta WHERE key = ?1")?;
+            let mut put = tx.prepare(
+                "INSERT INTO db_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            for (key, value) in entries {
+                let current: Option<String> =
+                    get.query_row(params![key], |row| row.get(0)).optional()?;
+                if current.as_deref() == Some(*value) {
+                    continue;
+                }
+                written += put.execute(params![key, value])?;
+            }
+        }
+        tx.commit()?;
+        Ok(written)
     }
 
     /// 表是否含指定列（种子 n-gram 表 WITHOUT ROWID 换代的双形态
@@ -1308,6 +1473,104 @@ impl crate::storage::Storage {
             n.hash(&mut hasher);
         }
 
+        // 第十四部分：x1de_ctx（的/地/得 槽词级上下文）。
+        // 表变更必须触发用户库重同步（单库模式靠 sync_x1dict_from_builtin 拷表）。
+        let de_exists: bool = self
+            .dict
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='x1de_ctx')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if de_exists {
+            let mut stmt = self.dict.prepare(
+                "SELECT level, k1, k2, de, di, de2 FROM x1de_ctx ORDER BY level, k1, k2",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?;
+            let mut n: u64 = 0;
+            for r in rows {
+                let (lv, k1, k2, de, di, de2) = r?;
+                lv.hash(&mut hasher);
+                k1.hash(&mut hasher);
+                k2.hash(&mut hasher);
+                de.hash(&mut hasher);
+                di.hash(&mut hasher);
+                de2.hash(&mut hasher);
+                n += 1;
+            }
+            n.hash(&mut hasher);
+        }
+
+        // 第十五部分：x1pattern / x1pattern_set（可泛化组词规则表）。
+        // 规则或词表改一行，用户库就必须重铺，否则装机侧停在旧规则。
+        let pat_exists: bool = self
+            .dict
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='x1pattern')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if pat_exists {
+            let mut stmt = self
+                .dict
+                .prepare("SELECT name, seq, comp, bonus, enabled FROM x1pattern ORDER BY name")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            let mut n: u64 = 0;
+            for r in rows {
+                let (name, seq, comp, bonus, enabled) = r?;
+                name.hash(&mut hasher);
+                seq.hash(&mut hasher);
+                comp.hash(&mut hasher);
+                bonus.hash(&mut hasher);
+                enabled.hash(&mut hasher);
+                n += 1;
+            }
+            n.hash(&mut hasher);
+        }
+        let pat_set_exists: bool = self
+            .dict
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='x1pattern_set')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if pat_set_exists {
+            let mut stmt = self
+                .dict
+                .prepare("SELECT set_name, word FROM x1pattern_set ORDER BY set_name, word")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut n: u64 = 0;
+            for r in rows {
+                let (name, word) = r?;
+                name.hash(&mut hasher);
+                word.hash(&mut hasher);
+                n += 1;
+            }
+            n.hash(&mut hasher);
+        }
+
         Ok(alloc::format!("{:016x}", hasher.finish()))
     }
 
@@ -1468,6 +1731,8 @@ impl crate::storage::Storage {
         )?;
         tx.commit()?;
         self.mark_local_correction();
+        // 个人学习成果层：人工修正记一笔，供学习层累积
+        self.record_x1dict_edit(&word.simplified, &word.pinyin, word.freq, word.is_primary);
         self.bump_x1dict_rev()?; // 缓存失效键（管理器编辑口）
         Ok(n)
     }
@@ -1526,6 +1791,13 @@ impl crate::storage::Storage {
             ],
         )?;
         self.mark_local_correction();
+        // 个人学习成果层：新键记存在；主键变了时旧键记删除
+        if n > 0 {
+            if old_text != word.simplified || old_pinyin != word.pinyin {
+                self.record_x1dict_deleted(old_text, old_pinyin);
+            }
+            self.record_x1dict_edit(&word.simplified, &word.pinyin, word.freq, word.is_primary);
+        }
         self.bump_x1dict_rev()?; // 缓存失效键
         Ok(n)
     }
@@ -1537,6 +1809,7 @@ impl crate::storage::Storage {
             params![text, pinyin],
         )?;
         self.mark_local_correction();
+        self.record_x1dict_deleted(text, pinyin);
         self.bump_x1dict_rev()?; // 缓存失效键
         Ok(n)
     }
@@ -1545,13 +1818,24 @@ impl crate::storage::Storage {
     ///
     /// 用户整词删除某词时调用，彻底从系统词库清除。
     /// 这样 DP 查 dict（含 x1dict_words 加载的 Trie）查不到该词，不再被选来拼绿词。
-    /// 返回删除的行数。写入后打本地修正标记（同 add）。
+    /// 返回删除的行数。实际删除后打本地修正标记（同 add）；0 行时不动系统词库元数据。
     pub fn delete_x1dict_word_by_text(&mut self, text: &str) -> rusqlite::Result<usize> {
+        // 个人学习成果层：先取读音清单再删，好逐个记修正
+        let removed = self.x1dict_readings(text)?;
         let n = self.dict.execute(
             "DELETE FROM x1dict_words WHERE simplified = ?1",
             params![text],
         )?;
+        // 没删到行（这个词不在系统词库里——它可能来自扩展词库，或只是个自造词）：
+        // 系统词库没变，不打本地修正标记、不动缓存版本号。否则每删一个扩展词，
+        // 合并键都跟着变，白重算一次。
+        if n == 0 {
+            return Ok(0);
+        }
         self.mark_local_correction();
+        for py in removed {
+            self.record_x1dict_deleted(text, &py);
+        }
         self.bump_x1dict_rev()?; // 缓存失效键
         Ok(n)
     }

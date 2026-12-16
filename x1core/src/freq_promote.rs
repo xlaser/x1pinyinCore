@@ -16,6 +16,7 @@
 //! （「的 de」降不影响「的 di」）。只提案系统词条目；用户自造词走
 //! promoteToSeed 通道（本模块不碰）。
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -97,34 +98,49 @@ pub fn analyze_freq_proposals(dict_db: &Path, user_db: &Path) -> Result<Vec<Freq
         it.filter_map(Result::ok).collect()
     };
 
+    // 先验数据一次读入并按语境建内存索引：pinyin → (总 freq, 词 → freq)。
+    // 原实现每条竞争证据执行两次 SQL（pinyin 等值查询依赖 idx_x1dict_pinyin）；
+    // 去掉该冗余索引后可省约 3.86MiB，而这里只全表扫描一次，避免每条证据
+    // 变成一次全表扫描。结果与原查询完全一致（(simplified,pinyin) 唯一）。
+    let mut by_ctx: HashMap<String, (i64, HashMap<String, i64>)> = HashMap::new();
+    {
+        let mut stmt = dict
+            .prepare("SELECT simplified, pinyin, freq FROM x1dict_words")
+            .map_err(|e| format!("读取词库 freq 失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (text, pinyin, freq) = row.map_err(|e| e.to_string())?;
+            let entry = by_ctx.entry(pinyin).or_default();
+            entry.0 += freq;
+            entry.1.insert(text, freq);
+        }
+    }
+
     let mut out: Vec<FreqProposal> = Vec::new();
     for (ctx, word, selects, total) in rows {
         if total < MIN_TOTAL {
             continue;
         }
-        // 先验：语境（pinyin=ctx）内系统词条目 freq 份额归一
-        let mut stmt = match dict.prepare("SELECT freq FROM x1dict_words WHERE pinyin = ?1") {
-            Ok(s) => s,
-            Err(_) => continue,
+        // 先验：语境（pinyin=ctx）内系统词条目 freq 份额归一；
+        // 该词的先验与旧 freq（(text, pinyin) 条目精确匹配）。
+        let Some((sum, group)) = by_ctx.get(&ctx) else {
+            continue;
         };
-        let freqs: Vec<i64> = stmt
-            .query_map([&ctx], |r| r.get(0))
-            .map(|it| it.filter_map(Result::ok).collect())
-            .unwrap_or_default();
-        let sum: i64 = freqs.iter().sum();
-        if sum <= 0 {
+        if *sum <= 0 {
             continue;
         }
-        // 该词的先验与旧 freq（(text, pinyin) 条目精确匹配）
-        let old_freq: i64 = match dict.query_row(
-            "SELECT freq FROM x1dict_words WHERE simplified = ?1 AND pinyin = ?2",
-            [&word, &ctx],
-            |r| r.get(0),
-        ) {
-            Ok(f) => f,
-            Err(_) => continue, // 非系统词条目（用户词等），不提案
+        let Some(&old_freq) = group.get(&word) else {
+            continue; // 非系统词条目（用户词等），不提案
         };
-        let prior_w = old_freq as f32 / sum as f32;
+        let prior_w = old_freq as f32 / *sum as f32;
         let smoothed_w =
             (selects as f32 + ALPHA_PIN as f32 * prior_w) / (total as f32 + ALPHA_PIN as f32);
         let deviation = smoothed_w - prior_w;

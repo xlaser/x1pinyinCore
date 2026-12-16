@@ -32,6 +32,43 @@ impl crate::storage::Storage {
         Ok(out)
     }
 
+    /// 用户词库的行数（上限按行数计，同词多读音各算一行，与管理器显示一致）。
+    pub fn user_words_count(&self) -> rusqlite::Result<i64> {
+        self.user()
+            .query_row("SELECT COUNT(*) FROM user_words", [], |r| r.get(0))
+    }
+
+    /// 最近一次写入时间最旧的 n 个词（按词去重；一个词多行取最早的那行；同时间按
+    /// 词的字典序，保证结果确定）。用户词库满了之后挑「最久没用」的词挪出去用。
+    pub fn user_words_oldest_texts(&self, limit: usize) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.user().prepare(
+            "SELECT text FROM user_words
+             GROUP BY text ORDER BY MIN(updated_at) ASC, text ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    /// 给定一批词在 user_words 里的全部行：(词, 读音, user_freq)。
+    pub fn user_words_rows_for_texts(
+        &self,
+        texts: &[String],
+    ) -> rusqlite::Result<Vec<(String, String, i64)>> {
+        let mut out = Vec::new();
+        let mut stmt = self
+            .user()
+            .prepare("SELECT pinyin, user_freq FROM user_words WHERE text = ?1")?;
+        for text in texts {
+            let rows = stmt.query_map(params![text], |r| {
+                Ok((text.clone(), r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
     /// 加载全部用户词（含拼音和词频）
     ///
     /// 供 `Engine::new_with_db()` 启动时把用户自造词回填到内存 Trie。
@@ -129,6 +166,30 @@ impl crate::storage::Storage {
         self.user_mut().execute("DELETE FROM user_words", [])
     }
 
+    /// 把用户库整库一致性备份到 `dest`（含预写日志里还没回写的内容）。
+    /// `dest` 已存在则报错。用 `VACUUM INTO`：不需要额外依赖，产物是紧凑的单文件。
+    pub fn backup_user_db(&mut self, dest: &Path) -> rusqlite::Result<()> {
+        let dest = dest.to_string_lossy().to_string();
+        self.user_mut().execute("VACUUM INTO ?1", params![dest])?;
+        Ok(())
+    }
+
+    /// 清空 user_words，并删掉 user_counts 里「这些词」的行。一个事务。
+    /// 其它学习表不动——输入习惯映射、拼音计数、二元三元搭配、竞争频率都是用户
+    /// 真实的学习数据。一键转存用。
+    pub fn clear_user_words_and_counts_for(&mut self, texts: &[String]) -> rusqlite::Result<()> {
+        let tx = self.user_mut().transaction()?;
+        tx.execute("DELETE FROM user_words", [])?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM user_counts WHERE text = ?1")?;
+            for text in texts {
+                stmt.execute(params![text])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 清空运行时统计三表（种子 DB 清洗用）。
     ///
     /// 种子 DB 是干净基线，这三张表是**运行时用户统计量**（输入习惯映射、多音字
@@ -216,6 +277,16 @@ impl crate::storage::Storage {
                 |r| r.get(0),
             )
             .unwrap_or(0)
+    }
+
+    /// 测试辅助：对 user_words 执行一条带 `?1` 文本参数的写语句。
+    #[cfg(test)]
+    pub(crate) fn raw_user_words_execute(
+        &mut self,
+        sql: &str,
+        text: &str,
+    ) -> rusqlite::Result<usize> {
+        self.user_mut().execute(sql, params![text])
     }
 
     /// 批量 upsert 用户词（绝对值替换）。

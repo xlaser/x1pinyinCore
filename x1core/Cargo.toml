@@ -1,6 +1,6 @@
 [package]
 name = "x1core"
-version = "1.3.6"
+version = "1.3.8"
 edition = "2021"
 authors = ["xlaser"]
 description = "Core pinyin input method engine for x1pinyin"
@@ -34,3 +34,14 @@ path = "src/tools/seed_init.rs"
 [[bin]]
 name = "ranker_trainer"
 path = "src/tools/ranker_trainer.rs"
+
+# 用户库页大小迁移（部署链调用，输入法已停时跑；双端同一个 exe）。
+[[bin]]
+name = "user_db_repage"
+path = "src/tools/user_db_repage.rs"
+
+# 符号/表情面板 C++ 头生成：改了表情/符号表后重新生成 palette_catalog.inc
+# （漂移守护测试在 x1core::catalog）。
+[[bin]]
+name = "symbol_catalog_dump"
+path = "src/tools/symbol_catalog_dump.rs"

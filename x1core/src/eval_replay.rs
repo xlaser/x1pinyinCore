@@ -12,7 +12,7 @@
 //! 中间态、教学连击、天马行空白造词）。过滤器三原则：
 //! ① 只标记**高置信噪音**（只有一种合理解释的模式，宁可漏杀不可错杀）；
 //! ② **标记分段而非删除**——全集/干净集/噪音集三栏并列，过滤改变可见；
-//! ③ **审计清单全量落盘**——被标记事件逐条列出供人工否决。
+//! ③ **复核清单全量落盘**——被标记事件逐条列出供人工否决。
 //! 承认的残留误差：打了错字但没纠正的事件在数据里不可见，无法过滤；
 //! 天马行空类无法可靠自动判定，不过滤。
 //!
@@ -21,38 +21,246 @@
 //! cargo test -p x1core --release eval_replay -- --nocapture
 //! ```
 //! 环境变量：
-//! - `X1_REPLAY_LOG`：selections.jsonl 路径（默认用户数据目录：macOS =
-//!   ~/Library/Application Support/x1pinyin，Windows = %APPDATA%\x1pinyin）
-//! - `X1_REPLAY_DB`：回放用 DB（默认复制用户 DB 到系统临时目录后用副本——绝不直接打开
-//!   活动 DB，避免锁冲突/迁移写入风险；**A/B 对比必须显式固定此变量**，
-//!   否则活动 DB 漂移会造成假差异）
+//! - `X1_REPLAY_LOG`：selections.jsonl 路径（默认当前数据目录下的——按指针解析，
+//!   macOS 默认 ~/Library/Application Support/x1pinyin，Windows 默认 %APPDATA%\x1pinyin）
+//! - `X1_REPLAY_DB`：**单库**模式的回放 DB。只有这一个文件里的表 + 上文，
+//!   **不带用户学习数据**（mac 双库布局下学习数据在 user.db）。没给时取数据目录里的
+//!   dict.db（旧布局 x1pinyin.db），再没有取仓库种子。
+//! - `X1_REPLAY_SPLIT=1`：**双库**模式——系统词库 + 用户库，带用户的学习数据（学过的词、
+//!   输入映射、黑名单）。库用 `X1_REPLAY_DICT_DB` + `X1_REPLAY_USER_DB` 指定，没给的那个
+//!   取数据目录里的同名文件。与 `X1_REPLAY_DB` 互斥；配置自相矛盾或定位不到就直接报错退出，
+//!   **不回落成另一种模式**——两种口径的数字不能混着比。
+//! - 无论哪种模式，一律先复制副本（连同 `-wal` / `-shm`）到 test-tmp 再打开，绝不直接
+//!   打开活动 DB 或仓库种子。**A/B 对比必须显式固定库**，否则活动 DB 漂移会造成假差异。
 //! - `X1_REPLAY_CHAIN`：1（默认）= 链式回放（按 ts 顺序，把前序 picked_text 推进
 //!   context，5 分钟间隔算新会话）；0 = 每条独立冷上下文
 //!
-//! 已知保真边界（v1 不处理）：日志的 context 字段恒为空（记录端未写入）→ 上下文
+//! 已知保真边界（v1 不处理）：日志的 context 字段恒为空（Swift 侧未记录）→ 上下文
 //! 靠链式重建（真实打字的近似）；引擎用默认 fuzzy/correction 配置（与用户偏好
 //! 可能有出入）；日志里混有极少数非拼音 input（符号提交等）会进 absent 统计。
 //! 测量工具不 assert 阈值（同 eval_baseline），JSON 落盘系统临时目录
-//! x1_eval_replay.json（跨平台：std::env::temp_dir）。
+//! x1_eval_replay.json（跨平台：std::env::temp_dir()）。
 
 #[cfg(test)]
 mod tests {
     use crate::engine::Engine;
 
-    /// x1 用户数据目录（跨平台：Windows = %APPDATA%\x1pinyin，macOS =
-    /// ~/Library/Application Support/x1pinyin）。
-    fn x1_data_dir() -> std::path::PathBuf {
-        if cfg!(windows) {
-            std::env::var_os("APPDATA")
-                .map(|v| std::path::PathBuf::from(v).join("x1pinyin"))
-                .unwrap_or_else(|| std::env::temp_dir().join("x1pinyin"))
-        } else {
-            let home = std::env::var("HOME").unwrap_or_default();
-            std::path::PathBuf::from(format!("{home}/Library/Application Support/x1pinyin"))
+    /// 一个库文件的出处。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Origin {
+        /// 环境变量里显式给的路径。
+        Explicit,
+        /// 当前数据目录（按指针解析）里的同名文件。
+        DataDir,
+        /// 仓库种子（`x1core/assets/x1pinyin.db`）。
+        RepoSeed,
+    }
+
+    /// 回放的数据源。两种模式口径不同，输出里必须写明用的是哪种——
+    /// 两种的数字不能混着比。
+    #[derive(Debug, Clone, PartialEq)]
+    enum Source {
+        /// 单库：只有这一个文件里的表 + 上文，**不带用户学习数据**。
+        Single(Origin),
+        /// 双库：系统词库 + 用户库，带用户的学习数据（学过的词、输入映射、黑名单）。
+        Split { dict: Origin, user: Origin },
+    }
+
+    /// 环境变量怎么决定数据源（纯函数，可单测）。`lookup` 读环境变量，`data_dir` 是当前
+    /// 数据目录（定位不到传 `None`）。`Err` 的内容是给使用者看的说明——配置自相矛盾或
+    /// 定位不到目录时直接报错，不回落成另一种模式。
+    fn decide_source(
+        lookup: &dyn Fn(&str) -> Option<String>,
+        data_dir: Option<&std::path::Path>,
+    ) -> Result<Source, String> {
+        let split = lookup("X1_REPLAY_SPLIT").is_some_and(|v| v != "0");
+        let db = lookup("X1_REPLAY_DB");
+        let dict = lookup("X1_REPLAY_DICT_DB");
+        let user = lookup("X1_REPLAY_USER_DB");
+        if !split {
+            if dict.is_some() || user.is_some() {
+                return Err(
+                    "给了 X1_REPLAY_DICT_DB / X1_REPLAY_USER_DB 却没设 X1_REPLAY_SPLIT=1。\n\
+                     要带用户学习数据：两个库都给（或都不给、取数据目录里的）并设 \
+                     X1_REPLAY_SPLIT=1；只跑单库：改用 X1_REPLAY_DB。"
+                        .into(),
+                );
+            }
+            if db.is_some() {
+                return Ok(Source::Single(Origin::Explicit));
+            }
+            // 默认：数据目录里的 dict.db（旧布局 x1pinyin.db）→ 仓库种子
+            let in_data_dir = data_dir
+                .is_some_and(|d| d.join("dict.db").is_file() || d.join("x1pinyin.db").is_file());
+            return Ok(Source::Single(if in_data_dir {
+                Origin::DataDir
+            } else {
+                Origin::RepoSeed
+            }));
+        }
+        if db.is_some() {
+            return Err(
+                "X1_REPLAY_SPLIT=1 与 X1_REPLAY_DB 不能同时给：单库和双库是两种口径。".into(),
+            );
+        }
+        if (dict.is_none() || user.is_none()) && data_dir.is_none() {
+            return Err(format!(
+                "X1_REPLAY_SPLIT=1 需要数据目录里的 dict.db / user.db，但定位不到数据目录（环境变量 \
+                 {} 缺失）。请显式给 X1_REPLAY_DICT_DB 和 X1_REPLAY_USER_DB。",
+                crate::data_dir::missing_env_name()
+            ));
+        }
+        let origin = |given: &Option<String>| {
+            if given.is_some() {
+                Origin::Explicit
+            } else {
+                Origin::DataDir
+            }
+        };
+        Ok(Source::Split {
+            dict: origin(&dict),
+            user: origin(&user),
+        })
+    }
+
+    /// 复制一个库文件及其 `-wal` / `-shm` 伴生文件（活库是 WAL 模式，最近的学习可能还在
+    /// WAL 里；只拷主文件会读不到）。只读源文件，目标先清掉旧的。
+    fn copy_db_set(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+        for suffix in ["", "-wal", "-shm"] {
+            let s = std::path::PathBuf::from(format!("{}{}", src.display(), suffix));
+            if !suffix.is_empty() && !s.exists() {
+                let _ = std::fs::remove_file(format!("{}{}", dst.display(), suffix));
+                continue;
+            }
+            let d = std::path::PathBuf::from(format!("{}{}", dst.display(), suffix));
+            let _ = std::fs::remove_file(&d);
+            std::fs::copy(&s, &d).map_err(|e| format!("复制 {} 失败: {e}", s.display()))?;
+        }
+        Ok(())
+    }
+
+    /// 复制好、可以打开的副本。
+    struct Prepared {
+        dict: std::path::PathBuf,
+        /// 双库模式才有。
+        user: Option<std::path::PathBuf>,
+        /// 给输出用的一句话：模式 + 每个库的出处。
+        describe: String,
+    }
+
+    /// 某个出处对应的源文件路径（双库模式下每个库的文件名固定）。
+    fn origin_path(
+        origin: Origin,
+        explicit: Option<&String>,
+        data_dir: Option<&std::path::Path>,
+        file_name: &str,
+    ) -> Result<std::path::PathBuf, String> {
+        match origin {
+            Origin::Explicit => Ok(explicit.map(std::path::PathBuf::from).unwrap_or_default()),
+            Origin::DataDir => Ok(data_dir.ok_or("定位不到数据目录")?.join(file_name)),
+            Origin::RepoSeed => Ok(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/x1pinyin.db"
+            ))),
         }
     }
 
-    /// 回放 JSON 输出路径（系统临时目录）。
+    /// 把数据源复制成副本（落在 `tmp` 下，一律不直接打开源文件）。`dir_note` 说明当前
+    /// 数据目录是怎么定位到的（默认目录 / 指针指向的自定义目录）。
+    ///
+    /// 副本文件名是固定的：`tmp` 必须是「这一次运行独占」的目录。回放主流程传 test-tmp
+    /// 根目录，测试各传自己的 `scratch_dir`——曾经测试和主流程共用根目录，并行时测试把
+    /// 自己的小库盖到主流程的副本上，回放打开的是别人的库（首选命中 0.1%）。
+    fn prepare(
+        src: &Source,
+        lookup: &dyn Fn(&str) -> Option<String>,
+        data_dir: Option<&std::path::Path>,
+        dir_note: &str,
+        tmp: &std::path::Path,
+    ) -> Result<Prepared, String> {
+        match src {
+            Source::Single(origin) => {
+                // 数据目录里旧布局的 x1pinyin.db 优先于 dict.db
+                let mut path = origin_path(*origin, lookup("X1_REPLAY_DB").as_ref(), data_dir, "")?;
+                let mut note = match origin {
+                    Origin::Explicit => "X1_REPLAY_DB".to_string(),
+                    Origin::DataDir => "数据目录".to_string(),
+                    Origin::RepoSeed => "仓库种子".to_string(),
+                };
+                if *origin == Origin::DataDir {
+                    let legacy = data_dir.unwrap().join("x1pinyin.db");
+                    path = if legacy.is_file() {
+                        legacy
+                    } else {
+                        data_dir.unwrap().join("dict.db")
+                    };
+                    note = format!(
+                        "数据目录里的 {}（{}）",
+                        path.file_name().unwrap().to_string_lossy(),
+                        dir_note
+                    );
+                }
+                let dst = tmp.join("x1_replay_db_copy.db");
+                copy_db_set(&path, &dst)?;
+                Ok(Prepared {
+                    dict: dst,
+                    user: None,
+                    describe: format!("单库（{note}；不带用户学习数据）"),
+                })
+            }
+            Source::Split { dict, user } => {
+                let dict_src = origin_path(
+                    *dict,
+                    lookup("X1_REPLAY_DICT_DB").as_ref(),
+                    data_dir,
+                    "dict.db",
+                )?;
+                let user_src = origin_path(
+                    *user,
+                    lookup("X1_REPLAY_USER_DB").as_ref(),
+                    data_dir,
+                    "user.db",
+                )?;
+                if !dict_src.is_file() {
+                    return Err(format!("系统词库不存在: {}", dict_src.display()));
+                }
+                if !user_src.is_file() {
+                    return Err(format!("用户库不存在: {}", user_src.display()));
+                }
+                let d_dst = tmp.join("x1_replay_dict_copy.db");
+                let u_dst = tmp.join("x1_replay_user_copy.db");
+                copy_db_set(&dict_src, &d_dst)?;
+                copy_db_set(&user_src, &u_dst)?;
+                let say = |o: Origin| match o {
+                    Origin::Explicit => "显式路径".to_string(),
+                    Origin::DataDir => format!("数据目录（{dir_note}）"),
+                    Origin::RepoSeed => unreachable!("双库模式的库不用仓库种子"),
+                };
+                Ok(Prepared {
+                    dict: d_dst,
+                    user: Some(u_dst),
+                    describe: format!(
+                        "双库（词库：{}；用户库：{}；带用户学习数据）",
+                        say(*dict),
+                        say(*user)
+                    ),
+                })
+            }
+        }
+    }
+
+    /// 按副本打开回放引擎：双库走 `open_split`，单库走 `new_with_db`。
+    fn open_replay_engine(p: &Prepared) -> Result<Engine, String> {
+        let dict = p.dict.to_string_lossy().into_owned();
+        match &p.user {
+            Some(user) => {
+                Engine::open_split(&dict, &user.to_string_lossy()).map_err(|e| format!("{e:?}"))
+            }
+            None => Engine::new_with_db(&dict).map_err(|e| format!("{e:?}")),
+        }
+    }
+
+    /// 回放 JSON 输出路径（系统临时目录；评测运行器读同一路径）。
     fn eval_json_path() -> std::path::PathBuf {
         std::env::temp_dir().join("x1_eval_replay.json")
     }
@@ -67,7 +275,7 @@ mod tests {
         picked_text: String,
     }
 
-    /// 噪音标记类型（审计清单用）。
+    /// 噪音标记类型（复核清单用）。
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum NoiseFlag {
         /// 纠正序列：同 input 连续（中间无其他输入）、间隔 ≤120s、picked_text 不同
@@ -153,7 +361,7 @@ mod tests {
         flags
     }
 
-    /// 极简 JSON 字段提取（selections.jsonl 是手工拼接的扁平结构，
+    /// 极简 JSON 字段提取（selections.jsonl 是 SelectionLogger 手工拼接的扁平结构，
     /// 无嵌套同名键冲突：input/picked/picked_text/ts 都是顶层键，candidates/features
     /// 数组内只有 text/freq/pinyin 不冲突）。逐字段定位 + 字符串 unescape，
     /// 比引入 serde_json 依赖更轻（x1core 保持零多余依赖）。
@@ -377,45 +585,61 @@ mod tests {
     /// 回放主流程（测量工具，不 assert 阈值——指标变化由人读 JSON 判断）。
     #[test]
     fn eval_replay() {
-        let log_path = std::env::var("X1_REPLAY_LOG").unwrap_or_else(|_| {
-            x1_data_dir()
-                .join("selections.jsonl")
-                .to_string_lossy()
-                .into_owned()
-        });
         let chain = std::env::var("X1_REPLAY_CHAIN").unwrap_or_else(|_| "1".to_string()) != "0";
 
-        // DB：默认复制用户 DB 到临时目录用副本（绝不直接打开活动用户 DB——
-        // 避免与运行中的输入法进程锁冲突，也避免引擎构造期的迁移写入污染真库）。
-        // A/B 对比时必须显式 export X1_REPLAY_DB 固定副本（DB 漂移陷阱）。
-        let db_path = std::env::var("X1_REPLAY_DB").unwrap_or_else(|_| {
-            // 候选源：合并布局用户库 → 分离布局 dict.db（分离布局下 x1pinyin.db
-            // 不存在）→ 仓库种子。**一律复制副本再打开**——旧版在合并库缺失时
-            // 直接返回 assets 种子路径，Storage::open 会把交付种子转 WAL 并写入
-            // 迁移标记。
-            let data_dir = x1_data_dir();
-            let candidates = [
-                data_dir.join("x1pinyin.db"),
-                data_dir.join("dict.db"),
-                std::path::PathBuf::from(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/assets/x1pinyin.db"
-                )),
-            ];
-            // DB 副本落项目 target/test-tmp，不占系统临时目录。
-            let dst = crate::test_tmp::dir().join("x1_replay_db_copy.db");
-            for src in &candidates {
-                if !src.exists() {
-                    continue;
-                }
-                let _ = std::fs::remove_file(&dst);
-                if std::fs::copy(src, &dst).is_ok() {
-                    return dst.to_string_lossy().into_owned();
-                }
+        // 当前数据目录：按指针解析（指针指向自定义目录时，默认目录里留下的是迁移前的旧库，
+        // 不读指针就会读到陈旧数据）。定位不到不猜成别的目录——见 x1core::data_dir。
+        let located = crate::data_dir::resolve();
+        let data_dir = located.as_ref().ok().map(|(d, _)| d.clone());
+        let dir_note = match &located {
+            Ok((_, how)) => how.describe().to_string(),
+            Err(miss) => format!("定位不到数据目录（环境变量 {miss} 缺失）"),
+        };
+        let dir_path_note = match &data_dir {
+            Some(d) => format!("{dir_note}：{}", d.display()),
+            None => dir_note.clone(),
+        };
+
+        let lookup = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let source = match decide_source(&lookup, data_dir.as_deref()) {
+            Ok(s) => s,
+            Err(why) => {
+                eprintln!("[eval_replay] 数据源配置有问题，停止（不回落成另一种模式）：\n  {why}");
+                return;
             }
-            // 无可用源：返回不存在的 dst，由下方 Engine::new_with_db 走「打开失败，跳过」
-            dst.to_string_lossy().into_owned()
-        });
+        };
+        // 一律复制副本再打开：绝不直接打开活动库或仓库种子（锁冲突、构造期迁移写入）。
+        let prepared = match prepare(
+            &source,
+            &lookup,
+            data_dir.as_deref(),
+            &dir_note,
+            &crate::test_tmp::dir(),
+        ) {
+            Ok(p) => p,
+            Err(why) => {
+                eprintln!("[eval_replay] {why}，跳过（非失败）");
+                return;
+            }
+        };
+        let db_path = prepared.dict.to_string_lossy().into_owned();
+        let user_db_path = prepared
+            .user
+            .as_ref()
+            .map(|u| u.to_string_lossy().into_owned());
+
+        let log_path = std::env::var("X1_REPLAY_LOG")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| data_dir.as_ref().map(|d| d.join("selections.jsonl")));
+        let Some(log_path) = log_path else {
+            eprintln!(
+                "[eval_replay] 没给 X1_REPLAY_LOG，也定位不到数据目录来找 selections.jsonl，跳过（非失败）"
+            );
+            return;
+        };
+        let log_path = log_path.to_string_lossy().into_owned();
 
         let content = match std::fs::read_to_string(&log_path) {
             Ok(c) => c,
@@ -435,15 +659,18 @@ mod tests {
         let flags = flag_noise(&events);
         let flagged: std::collections::HashMap<usize, NoiseFlag> = flags.iter().copied().collect();
 
-        let mut engine = match Engine::new_with_db(&db_path) {
+        let mut engine = match open_replay_engine(&prepared) {
             Ok(e) => e,
             Err(e) => {
-                eprintln!("[eval_replay] DB 打开失败 {db_path}: {e:?}，跳过");
+                eprintln!(
+                    "[eval_replay] 副本打开失败（{}）{db_path}: {e}，跳过（非失败）",
+                    prepared.describe
+                );
                 return;
             }
         };
-        // 智能单词识别关闭：行为回放测中文候选行为，英文候选会改变候选位次——
-        // 与 eval_baseline 同口径关闭。
+        // 智能单词识别关闭：行为回放测中文候选行为，
+        // 英文候选会改变候选位次——与 eval_baseline 同口径关闭。
         engine.set_smart_word_zh_enabled(false);
 
         // 三栏统计：全集 / 干净集 / 噪音集（防线二：过滤改变可见）
@@ -465,6 +692,8 @@ mod tests {
         let t0 = std::time::Instant::now();
         // 每条事件的回放位置（第二遍生成未修复样本时复用，不重复跑 process）
         let mut positions: Vec<Option<usize>> = Vec::with_capacity(events.len());
+        let dump_path = std::env::var("X1_REPLAY_DUMP").ok();
+        let mut dump: Vec<String> = Vec::new();
 
         for (idx, ev) in events.iter().enumerate() {
             if chain {
@@ -480,6 +709,22 @@ mod tests {
             let cands = engine.process(&ev.input);
             let pos = cands.iter().position(|c| c.text.as_ref() == ev.picked_text);
             positions.push(pos);
+            if dump_path.is_some() {
+                let top1 = cands
+                    .first()
+                    .map(|c| c.text.to_string())
+                    .unwrap_or_default();
+                dump.push(format!(
+                    "{{\"i\":{},\"input\":\"{}\",\"want\":\"{}\",\"pos\":{},\"top1\":\"{}\",\"picked\":{},\"noise\":{}}}",
+                    idx,
+                    json_escape(&ev.input),
+                    json_escape(&ev.picked_text),
+                    pos.map(|p| p + 1).unwrap_or(0),
+                    json_escape(&top1),
+                    ev.picked,
+                    flagged.contains_key(&idx)
+                ));
+            }
 
             overall.record(pos);
             match flagged.get(&idx) {
@@ -509,6 +754,12 @@ mod tests {
             }
         }
         let elapsed = t0.elapsed();
+        if let Some(path) = &dump_path {
+            match std::fs::write(path, dump.join("\n") + "\n") {
+                Ok(()) => println!("  逐条结果已写入 {path}"),
+                Err(e) => eprintln!("[eval_replay] 逐条结果写入失败 {path}: {e}"),
+            }
+        }
 
         // 控制台摘要
         println!(
@@ -518,6 +769,24 @@ mod tests {
             flagged.len()
         );
         println!("  耗时: {:?}", elapsed);
+        println!("  数据源: {}", prepared.describe);
+        println!(
+            "  词库副本: {db_path}{}",
+            user_db_path
+                .as_ref()
+                .map(|u| format!("；用户库副本: {u}"))
+                .unwrap_or_default()
+        );
+        println!("  数据目录: {dir_path_note}");
+        println!(
+            "  词库副本 sha256: {}{}",
+            sha256_of(&db_path),
+            user_db_path
+                .as_ref()
+                .map(|u| format!("；用户库副本 sha256: {}", sha256_of(u)))
+                .unwrap_or_default()
+        );
+        println!("  （未加载微型语法模型，与输入法现场不同；只重建上文、不学习）");
         let print_stat = |name: &str, s: &PosStat| {
             println!(
                 "  {name:22} n={:<5} 首选命中 {:.1}%  前三命中 {:.1}%  | 位置分布 1:{} 2:{} 3:{} 4-5:{} 6-10:{} 11-20:{} 20+:{}",
@@ -541,8 +810,8 @@ mod tests {
             print_stat(name, &len_buckets[i]);
         }
 
-        // 审计清单（防线三：被标记事件逐条可见，供人工否决）
-        println!("\n  --- 审计清单（被标记为噪音的事件，前 30 条；全量在 JSON）---");
+        // 复核清单（防线三：被标记事件逐条可见，供人工否决）
+        println!("\n  --- 复核清单（被标记为噪音的事件，前 30 条；全量在 JSON）---");
         for (idx, flag) in flags.iter().take(30) {
             let ev = &events[*idx];
             println!(
@@ -600,7 +869,25 @@ mod tests {
             .collect::<Vec<_>>()
             .join(", ");
         let json = format!(
-            "{{\n  \"version\": 2,\n  \"git_commit\": \"{}\",\n  \"db_path\": \"{}\",\n  \"db_sha256\": \"{}\",\n  \"log_path\": \"{}\",\n  \"log_sha256\": \"{}\",\n  \"chain\": {},\n  \"elapsed_ms\": {},\n  \"overall\": {},\n  \"clean\": {},\n  \"noise\": {},\n  \"was_top1\": {},\n  \"corrected\": {},\n  \"len_1_2\": {},\n  \"len_3_6\": {},\n  \"len_7_12\": {},\n  \"len_13p\": {},\n  \"audit\": [{}],\n  \"unfixed_samples\": [{}]\n}}\n",
+            "{{\n  \"version\": 2,\n  \"mode\": \"{}\",\n  \"source\": \"{}\",\n  \"data_dir\": \"{}\",\n  \"data_dir_resolution\": \"{}\",\n  \"user_db_path\": \"{}\",\n  \"user_db_sha256\": \"{}\",\n  \"git_commit\": \"{}\",\n  \"db_path\": \"{}\",\n  \"db_sha256\": \"{}\",\n  \"log_path\": \"{}\",\n  \"log_sha256\": \"{}\",\n  \"chain\": {},\n  \"elapsed_ms\": {},\n  \"overall\": {},\n  \"clean\": {},\n  \"noise\": {},\n  \"was_top1\": {},\n  \"corrected\": {},\n  \"len_1_2\": {},\n  \"len_3_6\": {},\n  \"len_7_12\": {},\n  \"len_13p\": {},\n  \"audit\": [{}],\n  \"unfixed_samples\": [{}]\n}}\n",
+            if prepared.user.is_some() {
+                "split"
+            } else {
+                "single"
+            },
+            json_escape(&prepared.describe),
+            json_escape(
+                &data_dir
+                    .as_ref()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
+            json_escape(&dir_note),
+            json_escape(user_db_path.as_deref().unwrap_or("")),
+            user_db_path
+                .as_ref()
+                .map(|u| sha256_of(u))
+                .unwrap_or_default(),
             git_commit(),
             json_escape(&db_path),
             sha256_of(&db_path),
@@ -623,5 +910,233 @@ mod tests {
         let json_path = eval_json_path();
         let _ = std::fs::write(&json_path, json);
         println!("\nJSON 已写入 {}", json_path.display());
+    }
+
+    /// 假的环境变量表。
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k: &str| m.get(k).cloned()
+    }
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let d = crate::test_tmp::dir().join(format!(
+            "x1_replay_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn source_defaults_to_single_and_never_mixes_modes() {
+        let nowhere = std::path::Path::new("/nowhere/x1pinyin");
+        assert_eq!(
+            decide_source(&env(&[]), None).unwrap(),
+            Source::Single(Origin::RepoSeed),
+            "定位不到数据目录：单库、仓库种子"
+        );
+        assert_eq!(
+            decide_source(&env(&[]), Some(nowhere)).unwrap(),
+            Source::Single(Origin::RepoSeed),
+            "数据目录里没有库：仓库种子"
+        );
+        assert_eq!(
+            decide_source(&env(&[("X1_REPLAY_DB", "/tmp/a.db")]), None).unwrap(),
+            Source::Single(Origin::Explicit)
+        );
+        assert_eq!(
+            decide_source(
+                &env(&[("X1_REPLAY_SPLIT", "0"), ("X1_REPLAY_DB", "/tmp/a.db")]),
+                None
+            )
+            .unwrap(),
+            Source::Single(Origin::Explicit),
+            "SPLIT=0 等于没开"
+        );
+        let why = decide_source(&env(&[("X1_REPLAY_DICT_DB", "/tmp/d.db")]), None).unwrap_err();
+        assert!(
+            why.contains("X1_REPLAY_SPLIT=1"),
+            "只给一个双库变量要报错并说明怎么改: {why}"
+        );
+        assert!(decide_source(&env(&[("X1_REPLAY_USER_DB", "/tmp/u.db")]), Some(nowhere)).is_err());
+        assert!(
+            decide_source(
+                &env(&[("X1_REPLAY_SPLIT", "1"), ("X1_REPLAY_DB", "/tmp/a.db")]),
+                Some(nowhere)
+            )
+            .is_err(),
+            "SPLIT 与 DB 互斥"
+        );
+        let why = decide_source(&env(&[("X1_REPLAY_SPLIT", "1")]), None).unwrap_err();
+        assert!(
+            why.contains("X1_REPLAY_DICT_DB") && why.contains(crate::data_dir::missing_env_name()),
+            "定位不到数据目录：报错并要求显式给路径，不回落单库: {why}"
+        );
+    }
+
+    #[test]
+    fn source_split_resolves_each_db_independently() {
+        let nowhere = std::path::Path::new("/nowhere/x1pinyin");
+        assert_eq!(
+            decide_source(&env(&[("X1_REPLAY_SPLIT", "1")]), Some(nowhere)).unwrap(),
+            Source::Split {
+                dict: Origin::DataDir,
+                user: Origin::DataDir
+            }
+        );
+        assert_eq!(
+            decide_source(
+                &env(&[
+                    ("X1_REPLAY_SPLIT", "1"),
+                    ("X1_REPLAY_DICT_DB", "/tmp/d.db"),
+                    ("X1_REPLAY_USER_DB", "/tmp/u.db")
+                ]),
+                None
+            )
+            .unwrap(),
+            Source::Split {
+                dict: Origin::Explicit,
+                user: Origin::Explicit
+            },
+            "两个都显式给：不需要数据目录"
+        );
+        assert_eq!(
+            decide_source(
+                &env(&[("X1_REPLAY_SPLIT", "1"), ("X1_REPLAY_DICT_DB", "/tmp/d.db")]),
+                Some(nowhere)
+            )
+            .unwrap(),
+            Source::Split {
+                dict: Origin::Explicit,
+                user: Origin::DataDir
+            }
+        );
+        // 单库默认：数据目录里有 dict.db 才取它，否则仓库种子
+        let tmp = scratch_dir("src");
+        assert_eq!(
+            decide_source(&env(&[]), Some(&tmp)).unwrap(),
+            Source::Single(Origin::RepoSeed)
+        );
+        std::fs::write(tmp.join("dict.db"), b"x").unwrap();
+        assert_eq!(
+            decide_source(&env(&[]), Some(&tmp)).unwrap(),
+            Source::Single(Origin::DataDir)
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 双库副本确实带上了用户库里的学习数据；同一份词库换成没学过的用户库、或走单库，
+    /// 都没有。复制时 `-wal` / `-shm` 伴生文件要跟着走。
+    #[test]
+    fn split_copies_carry_user_learning() {
+        use crate::storage::{Storage, X1DictWord};
+        let tmp = scratch_dir("split");
+        let (dict, user) = (tmp.join("dict.db"), tmp.join("user.db"));
+        let (dict_s, user_s) = (
+            dict.to_string_lossy().into_owned(),
+            user.to_string_lossy().into_owned(),
+        );
+        {
+            let mut s = Storage::open_split(&dict_s, &user_s).unwrap();
+            s.import_x1dict_batch(&[
+                X1DictWord {
+                    simplified: "统一".into(),
+                    pinyin: "tong yi".into(),
+                    freq: 3000,
+                    ..Default::default()
+                },
+                X1DictWord {
+                    simplified: "做法".into(),
+                    pinyin: "zuo fa".into(),
+                    freq: 2637,
+                    ..Default::default()
+                },
+            ])
+            .unwrap();
+            s.replace_input_mappings(&[("tongyizuofa".into(), "统一做法".into(), 2)])
+                .unwrap();
+            s.replace_counts(&[("统一做法".into(), 2)]).unwrap();
+        }
+        // 模拟活库还带着 WAL 伴生文件
+        std::fs::write(format!("{user_s}-wal"), b"wal").unwrap();
+
+        let open_with = |pairs: &[(&str, &str)]| {
+            let lookup = env(pairs);
+            let src = decide_source(&lookup, None).unwrap();
+            let prepared = prepare(&src, &lookup, None, "测试", &tmp).unwrap();
+            open_replay_engine(&prepared).unwrap()
+        };
+        let split = [
+            ("X1_REPLAY_SPLIT", "1"),
+            ("X1_REPLAY_DICT_DB", dict_s.as_str()),
+            ("X1_REPLAY_USER_DB", user_s.as_str()),
+        ];
+        let lookup = env(&split);
+        let src = decide_source(&lookup, None).unwrap();
+        let prepared = prepare(&src, &lookup, None, "测试", &tmp).unwrap();
+        // 副本必须是源文件的完整拷贝（曾因和别的测试共用副本文件名被盖成小库）
+        let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            size(&prepared.dict) >= size(&dict)
+                && size(prepared.user.as_ref().unwrap()) >= size(&user),
+            "副本应是源文件的完整拷贝: 词库 {} vs {}，用户库 {} vs {}",
+            size(&prepared.dict),
+            size(&dict),
+            size(prepared.user.as_ref().unwrap()),
+            size(&user)
+        );
+        assert!(
+            prepared.describe.contains("带用户学习数据"),
+            "{}",
+            prepared.describe
+        );
+        assert!(
+            prepared.describe.contains("显式路径"),
+            "{}",
+            prepared.describe
+        );
+        assert!(
+            std::fs::metadata(format!("{}-wal", prepared.user.as_ref().unwrap().display())).is_ok(),
+            "WAL 伴生文件要跟着复制"
+        );
+        let engine = open_replay_engine(&prepared).unwrap();
+        assert!(
+            engine.green_memo.contains_key("tongyizuofa"),
+            "双库副本应带上学过的映射"
+        );
+        drop(engine);
+
+        let blank = tmp.join("blank_user.db");
+        {
+            let _ = Storage::open_split(&dict_s, blank.to_str().unwrap()).unwrap();
+        }
+        let blank_s = blank.to_string_lossy().into_owned();
+        let with_blank = [
+            ("X1_REPLAY_SPLIT", "1"),
+            ("X1_REPLAY_DICT_DB", dict_s.as_str()),
+            ("X1_REPLAY_USER_DB", blank_s.as_str()),
+        ];
+        let engine = open_with(&with_blank);
+        assert!(
+            !engine.green_memo.contains_key("tongyizuofa"),
+            "学习数据来自用户库，不来自词库"
+        );
+        drop(engine);
+
+        let engine = open_with(&[("X1_REPLAY_DB", dict_s.as_str())]);
+        assert!(
+            !engine.green_memo.contains_key("tongyizuofa"),
+            "单库模式不带用户学习数据"
+        );
+        drop(engine);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

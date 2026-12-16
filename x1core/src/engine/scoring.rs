@@ -502,7 +502,7 @@ impl crate::engine::Engine {
     /// 两层成对裁决（选择史 20× 守卫、首分歧窗口）可三元成环，真实用户
     /// 积累选择史后打字即可触发全序违规 panic。
     ///
-    /// 背景（wangou 报障）：显示/消费链（`pick_segmentation`）此前同分时
+    /// 背景（wangou 案例）：显示/消费链（`pick_segmentation`）此前同分时
     /// 「保留先枚举到的」——DFS 长音节优先把 wang|ou 排在 wan|gou 前，平分
     /// 即定；候选链却走上述精细裁决选 wan|gou。两边切分不同 → 预编辑显示
     /// wang'ou、候选却是「wan」音字；选「弯」后 consumed 按显示切分的前 n
@@ -960,7 +960,11 @@ impl crate::engine::Engine {
             .filter(|c| *c != '\'' && *c != ' ')
             .collect();
         let pin_chars: Vec<char> = pin_key.replace(' ', "").chars().collect();
-        let is_precise = pin_chars == input_chars;
+        // 单字母辅音输入（m 等）按首字母前缀态：候选拼音恰为 "m"（呒/呣）虽字面
+        // 相等，但语义不是同音精确竞争（否则历史残留会让生僻字吃满竞争加成、
+        // 压过没/吗等常用前缀字）。a/e/o 单字母完整音节不受影响。
+        let is_precise =
+            !crate::pinyin::is_lone_consonant_prefix(&precise_input) && pin_chars == input_chars;
         // 上下文同音证据：绝对分 bonus（正增量才计入）。
         // 零证据 = 0；只在「用户在该语境实际选过某读法」时非零。
         let mut ctx_homophone_bonus: u64 = 0;
@@ -1544,9 +1548,13 @@ impl crate::engine::Engine {
             // 例如 lilizi 中，li 的精确单字（里/力/理/锂...）应排在 liang/lian/liu
             // 等前缀匹配的字前面，否则用户翻页看到的全是无关的前缀字。
             if a_is_single && b_is_single {
-                if let Some(syl) = best_syllables.first() {
-                    let a_exact = a.pinyin.split_whitespace().next() == Some(*syl);
-                    let b_exact = b.pinyin.split_whitespace().next() == Some(*syl);
+                if let Some(syl) = best_syllables
+                    .first()
+                    .copied()
+                    .filter(|syl| !crate::pinyin::is_lone_consonant_prefix(syl))
+                {
+                    let a_exact = a.pinyin.split_whitespace().next() == Some(syl);
+                    let b_exact = b.pinyin.split_whitespace().next() == Some(syl);
                     if a_exact != b_exact {
                         return if a_exact {
                             Ordering::Less
@@ -1563,7 +1571,10 @@ impl crate::engine::Engine {
                 _ => {}
             }
 
-            if let Some(syl) = single_syllable_input {
+            // 单字母辅音输入（m 等）无完整音节精确层：全部按前缀候选同层比较
+            if let Some(syl) =
+                single_syllable_input.filter(|syl| !crate::pinyin::is_lone_consonant_prefix(syl))
+            {
                 let a_exact = a.pinyin.split_whitespace().next() == Some(syl);
                 let b_exact = b.pinyin.split_whitespace().next() == Some(syl);
                 if a_exact != b_exact {
@@ -1658,7 +1669,7 @@ impl crate::engine::Engine {
         } else {
             single_syllable_input
         };
-        if let Some(syl) = cur_syl {
+        if let Some(syl) = cur_syl.filter(|syl| !crate::pinyin::is_lone_consonant_prefix(syl)) {
             if a_is_single && a.pinyin.split_whitespace().next() == Some(syl) {
                 score_a += self.primary_reading_bonus(a);
             }
@@ -1702,6 +1713,93 @@ impl crate::engine::Engine {
 
         // 最终按 pinyin、text 升序确保确定性全序
         a.pinyin.cmp(&b.pinyin).then_with(|| a.text.cmp(&b.text))
+    }
+
+    /// 候选与上一上屏词的关联——「上下文关联的置信度」在结构层的全部含义。与统一排序
+    /// 第 3 层 collocation、第 3.5 层用户强 bigram 同口径、同先后：
+    /// `(与它成词库搭配, 与它有用户强 bigram)`，元组比较，搭配在前。没有上文 =
+    /// `(false, false)`。只认达到硬规则门槛的证据；弱 bigram、种子 bigram 加分留在打分层。
+    pub(crate) fn context_link_strength(&self, text: &str, pinyin: &str) -> (bool, bool) {
+        let Some(prev) = self.context.last() else {
+            return (false, false);
+        };
+        let collocation = !self.suppress_collocation_after_word
+            && self.dict.collocation_freq(prev, text, pinyin).is_some();
+        let strong_bigram =
+            self.freq.user_word_bigram_count(prev, text) >= Self::ADJACENT_BIGRAM_HARD_MIN_COUNT;
+        (collocation, strong_bigram)
+    }
+
+    /// 绿词记忆条目之间的强弱序（三处消费端共用：≥3 块内 lift、全覆盖召回、
+    /// input_mappings 兜底召回。两者都合理时结合用户上下文判断，判断不了则并排交给
+    /// 用户选择）：
+    /// ① 与上一上屏词的关联（`context_link_strength`，当前这句话的意图）；
+    /// ② 学过的次数（gf = 1000 + 次数 × 1000）；
+    /// ③ 本次运行里最近选过谁（recent_score 带衰减、不落盘，重启后为 0）；
+    /// ④ 文本降序——前三项都平局就是没有上下文证据，顺序固定即可；几条并排摆出来
+    ///    让用户选（并排由句子插入位置保证，见 mod.rs 的 `last_green_pos`）。
+    ///
+    /// `Less` = a 在前。`stored_py` 是学习时记下的读音；读音都解析不出时回落
+    /// `fallback_py`（两处调用方分别是 valid_syl / best_syllables 的 join）。无上文时
+    /// ① 恒平局，不解析读音。
+    pub(crate) fn memo_strength_cmp(
+        &self,
+        input: &str,
+        fallback_py: &str,
+        a: (&str, u32, Option<&str>),
+        b: (&str, u32, Option<&str>),
+    ) -> Ordering {
+        if self.context.last().is_some() {
+            let resolve = |t: &str, stored: Option<&str>| -> String {
+                stored
+                    .map(str::to_owned)
+                    .or_else(|| self.derive_reading_from_text(input, t))
+                    .unwrap_or_else(|| fallback_py.to_owned())
+            };
+            let sa = self.context_link_strength(a.0, &resolve(a.0, a.2));
+            let sb = self.context_link_strength(b.0, &resolve(b.0, b.2));
+            if sa != sb {
+                return sb.cmp(&sa);
+            }
+        }
+        b.1.cmp(&a.1)
+            .then_with(|| {
+                let ra = self.freq.recent_score(a.0);
+                let rb = self.freq.recent_score(b.0);
+                rb.cmp(&ra)
+            })
+            .then_with(|| b.0.cmp(a.0))
+    }
+
+    /// 学过的绿词该插在候选列表的哪一位（排序上优先，但仍需考虑上下文关联的
+    /// 置信度）：排在所有**覆盖全部输入**的非绿词
+    /// 候选之前——没学过的同长整词、纠错 / 延长猜测的整词读法、以它为前缀的延长词。
+    /// 例外：列表开头连续几条这样的候选里，有与上一上屏词的关联明显强于它的，它排到
+    /// 那几条后面。不覆盖全部输入的短词不算对手（它们本来就在完整匹配之后），扫描遇到
+    /// 即停。
+    pub(crate) fn learned_insert_pos(
+        &self,
+        list: &[Candidate],
+        text: &str,
+        pinyin: &str,
+        best_syllables: &[&str],
+    ) -> usize {
+        let mine = self.context_link_strength(text, pinyin);
+        let mut pos = 0;
+        for (i, c) in list.iter().enumerate() {
+            if c.is_sentence
+                || !(Self::is_pinyin_full_match(c, best_syllables)
+                    || Self::covers_all_input(c, best_syllables))
+            {
+                break;
+            }
+            if self.context_link_strength(&c.text, &c.pinyin) > mine {
+                pos = i + 1;
+            } else {
+                break;
+            }
+        }
+        pos
     }
 
     /// 计算候选的排序键（键预计算排序）。
@@ -1757,9 +1855,10 @@ impl crate::engine::Engine {
                     3
                 }
             } else {
-                let exact = best_syllables
-                    .first()
-                    .is_some_and(|syl| c.pinyin.split_whitespace().next() == Some(*syl));
+                let exact = best_syllables.first().is_some_and(|syl| {
+                    !crate::pinyin::is_lone_consonant_prefix(syl)
+                        && c.pinyin.split_whitespace().next() == Some(*syl)
+                });
                 if exact {
                     4
                 } else {
@@ -1767,8 +1866,11 @@ impl crate::engine::Engine {
                 }
             }
         } else if is_single {
-            let exact = single_syllable_input
-                .is_some_and(|syl| c.pinyin.split_whitespace().next() == Some(syl));
+            // 单字母辅音输入（m 等）无完整音节精确层：与前缀候选同层按分数排序
+            let exact = single_syllable_input.is_some_and(|syl| {
+                !crate::pinyin::is_lone_consonant_prefix(syl)
+                    && c.pinyin.split_whitespace().next() == Some(syl)
+            });
             if exact {
                 0
             } else {
@@ -1819,7 +1921,7 @@ impl crate::engine::Engine {
         } else {
             single_syllable_input
         };
-        if let Some(syl) = cur_syl {
+        if let Some(syl) = cur_syl.filter(|syl| !crate::pinyin::is_lone_consonant_prefix(syl)) {
             if is_single && c.pinyin.split_whitespace().next() == Some(syl) {
                 score += self.primary_reading_bonus(c);
             }

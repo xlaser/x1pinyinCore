@@ -119,7 +119,11 @@ struct RecentEntry {
 /// - 同 (prev, text) 重复条目：count 后写覆盖（旧 inner.insert）；
 ///   totals 仍累加全部条目（旧 `entry().or_insert(0) += count`）。
 /// 种子 bigram 磁盘缓存魔数+版本（布局变更时 bump，旧缓存校验失败自动重建）。
-const SEED_BIGRAM_CACHE_MAGIC: &[u8; 8] = b"X1SBC001";
+/// X1SBC002（体积压缩）：span len / count 收 u8、totals 收
+/// u32（种子词≤8字≤24字节、count≤53 均 fit），数据逐字不变、编码更密，
+/// 6.7MB→~4.5MB。溢出（len/count>255、totals>u32）→ to_cache_bytes 返 None，
+/// 调用方跳缓存写入、下次启动 SQL 重建（自愈）。
+const SEED_BIGRAM_CACHE_MAGIC: &[u8; 8] = b"X1SBC002";
 /// 头部长度：magic(8) + 内容哈希(16 ASCII) + 4×u32 计数
 const SEED_BIGRAM_CACHE_HEADER_LEN: usize = 8 + 16 + 16;
 
@@ -430,15 +434,26 @@ impl BigramCsrTable {
     /// `content_hash` = 用户 DB 的 `x1dict_sync_hash`（16 字符 hex），写入头部
     /// 作新鲜度键：种子表更新必经 sync（表只读），sync 同步更新 hash →
     /// 旧缓存自动失效。格式校验见 from_cache_bytes。
-    pub(crate) fn to_cache_bytes(&self, content_hash: &str) -> Vec<u8> {
+    pub(crate) fn to_cache_bytes(&self, content_hash: &str) -> Option<Vec<u8>> {
+        // X1SBC002 紧凑布局守卫：len/count u8、totals u32。任一溢出 → None，
+        // 调用方跳缓存写入（下次启动 SQL 重建，自愈），绝不静默截断损数据。
+        if self.prev_spans.iter().any(|&(_, l)| l > 255)
+            || self.text_spans.iter().any(|&(_, l)| l > 255)
+            || self.counts.iter().any(|&c| c > 255)
+            || self.totals.iter().any(|&t| t > u32::MAX as u64)
+            || self.prev_blob.len() > u32::MAX as usize
+            || self.text_blob.len() > u32::MAX as usize
+        {
+            return None;
+        }
         let mut out = Vec::with_capacity(
             SEED_BIGRAM_CACHE_HEADER_LEN
-                + self.prev_spans.len() * 8
+                + self.prev_spans.len() * 5
                 + self.starts.len() * 4
-                + self.totals.len() * 8
+                + self.totals.len() * 4
                 + self.prev_blob.len()
-                + self.text_spans.len() * 8
-                + self.counts.len() * 4
+                + self.text_spans.len() * 5
+                + self.counts.len()
                 + self.text_blob.len(),
         );
         out.extend_from_slice(SEED_BIGRAM_CACHE_MAGIC);
@@ -453,24 +468,24 @@ impl BigramCsrTable {
         w32(&mut out, self.text_blob.len() as u32);
         for &(o, l) in &self.prev_spans {
             w32(&mut out, o);
-            w32(&mut out, l);
+            out.push(l as u8);
         }
         for &s in &self.starts {
             w32(&mut out, s);
         }
         for &t in &self.totals {
-            out.extend_from_slice(&t.to_le_bytes());
+            w32(&mut out, t as u32);
         }
         out.extend_from_slice(self.prev_blob.as_bytes());
         for &(o, l) in &self.text_spans {
             w32(&mut out, o);
-            w32(&mut out, l);
+            out.push(l as u8);
         }
         for &c in &self.counts {
-            w32(&mut out, c);
+            out.push(c as u8);
         }
         out.extend_from_slice(self.text_blob.as_bytes());
-        out
+        Some(out)
     }
 
     /// 从磁盘缓存字节反序列化；任何不一致返回 None（调用方回退 SQL 重建
@@ -484,6 +499,11 @@ impl BigramCsrTable {
             let s = b.get(*off..*off + 4)?;
             *off += 4;
             Some(u32::from_le_bytes(s.try_into().ok()?))
+        }
+        fn rd_u8(b: &[u8], off: &mut usize) -> Option<u8> {
+            let v = *b.get(*off)?;
+            *off += 1;
+            Some(v)
         }
         if bytes.len() < SEED_BIGRAM_CACHE_HEADER_LEN {
             return None;
@@ -499,14 +519,16 @@ impl BigramCsrTable {
         let n_texts = rd_u32(bytes, &mut off)? as usize;
         let prev_blob_len = rd_u32(bytes, &mut off)? as usize;
         let text_blob_len = rd_u32(bytes, &mut off)? as usize;
-        // 总长度必须精确一致（截断/追加/字段错位都拒收）
+        // 总长度必须精确一致（截断/追加/字段错位都拒收）。
+        // X1SBC002 紧凑布局：prev_spans 5B + starts 4B + totals 4B +
+        // text_spans 5B + counts 1B。
         let expected = SEED_BIGRAM_CACHE_HEADER_LEN
-            .checked_add(n_prevs.checked_mul(8)?)?
+            .checked_add(n_prevs.checked_mul(5)?)?
             .checked_add((n_prevs.checked_add(1)?).checked_mul(4)?)?
-            .checked_add(n_prevs.checked_mul(8)?)?
+            .checked_add(n_prevs.checked_mul(4)?)?
             .checked_add(prev_blob_len)?
-            .checked_add(n_texts.checked_mul(8)?)?
-            .checked_add(n_texts.checked_mul(4)?)?
+            .checked_add(n_texts.checked_mul(5)?)?
+            .checked_add(n_texts)?
             .checked_add(text_blob_len)?;
         if bytes.len() != expected {
             return None;
@@ -514,7 +536,7 @@ impl BigramCsrTable {
 
         let mut prev_spans = Vec::with_capacity(n_prevs);
         for _ in 0..n_prevs {
-            prev_spans.push((rd_u32(bytes, &mut off)?, rd_u32(bytes, &mut off)?));
+            prev_spans.push((rd_u32(bytes, &mut off)?, rd_u8(bytes, &mut off)? as u32));
         }
         let mut starts = Vec::with_capacity(n_prevs + 1);
         for _ in 0..=n_prevs {
@@ -522,19 +544,17 @@ impl BigramCsrTable {
         }
         let mut totals = Vec::with_capacity(n_prevs);
         for _ in 0..n_prevs {
-            let s = bytes.get(off..off + 8)?;
-            off += 8;
-            totals.push(u64::from_le_bytes(s.try_into().ok()?));
+            totals.push(rd_u32(bytes, &mut off)? as u64);
         }
         let prev_blob_bytes = bytes.get(off..off + prev_blob_len)?;
         off += prev_blob_len;
         let mut text_spans = Vec::with_capacity(n_texts);
         for _ in 0..n_texts {
-            text_spans.push((rd_u32(bytes, &mut off)?, rd_u32(bytes, &mut off)?));
+            text_spans.push((rd_u32(bytes, &mut off)?, rd_u8(bytes, &mut off)? as u32));
         }
         let mut counts = Vec::with_capacity(n_texts);
         for _ in 0..n_texts {
-            counts.push(rd_u32(bytes, &mut off)?);
+            counts.push(rd_u8(bytes, &mut off)? as u32);
         }
         let text_blob_bytes = bytes.get(off..off + text_blob_len)?;
 
@@ -1654,7 +1674,7 @@ mod tests {
             ("我".to_string(), "们".to_string(), 42),
         ]);
         let hash = "0123456789abcdef";
-        let bytes = t.to_cache_bytes(hash);
+        let bytes = t.to_cache_bytes(hash).expect("种子表应可序列化");
         let u = BigramCsrTable::from_cache_bytes(&bytes, hash).expect("合法缓存必须解析成功");
         // 查询结果与原表逐位一致（含覆盖语义与 totals 累加语义）
         for (p, x) in [("天", "气"), ("饭", "吃"), ("饭", "做"), ("我", "们")] {
@@ -1690,10 +1710,64 @@ mod tests {
 
         // 空表往返
         let empty = BigramCsrTable::from_entries(Vec::new());
-        let eb = empty.to_cache_bytes(hash);
+        let eb = empty.to_cache_bytes(hash).expect("空表应可序列化");
         let eu = BigramCsrTable::from_cache_bytes(&eb, hash).expect("空表缓存应可解析");
         assert_eq!(eu.len(), 0);
         assert_eq!(eu.get("饭", "吃"), None);
+    }
+
+    /// X1SBC002 紧凑格式守护（体积压缩）：
+    /// len/count 收 u8、totals 收 u32，数据逐字不变但编码更密。
+    /// 一旦有人改回 u32 宽布局，尺寸断言变红。
+    #[test]
+    fn test_seed_bigram_cache_compact_format() {
+        let t = BigramCsrTable::from_entries(vec![
+            ("天".to_string(), "气".to_string(), 100),
+            ("饭".to_string(), "吃".to_string(), 15),
+            ("饭".to_string(), "做".to_string(), 5),
+            ("我".to_string(), "们".to_string(), 42),
+        ]);
+        let hash = "0123456789abcdef";
+        let bytes = t.to_cache_bytes(hash).expect("种子表应可序列化");
+        // 魔数 bumped
+        assert_eq!(&bytes[..8], b"X1SBC002", "紧凑格式魔数");
+        // 头部计数（与 X1SBC001 同布局：magic8+hash16+4×u32）
+        let n_prevs = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+        let n_texts = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
+        let prev_blob_len = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
+        let text_blob_len = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
+        // 紧凑布局：prev_spans 5B + starts 4B + totals 4B + text_spans 5B + counts 1B
+        let compact = 40
+            + n_prevs * 5
+            + (n_prevs + 1) * 4
+            + n_prevs * 4
+            + prev_blob_len
+            + n_texts * 5
+            + n_texts
+            + text_blob_len;
+        assert_eq!(bytes.len(), compact, "紧凑格式尺寸公式");
+        // 旧 X1SBC001 宽布局（8/4/8/8/4）必然更大
+        let wide = 40
+            + n_prevs * 8
+            + (n_prevs + 1) * 4
+            + n_prevs * 8
+            + prev_blob_len
+            + n_texts * 8
+            + n_texts * 4
+            + text_blob_len;
+        assert!(
+            bytes.len() < wide,
+            "紧凑格式必须小于宽布局: {} vs {}",
+            bytes.len(),
+            wide
+        );
+        // 往返数据逐字不变
+        let u = BigramCsrTable::from_cache_bytes(&bytes, hash).expect("紧凑缓存解析");
+        for (p, x) in [("天", "气"), ("饭", "吃"), ("饭", "做"), ("我", "们")] {
+            assert_eq!(u.get(p, x), t.get(p, x));
+        }
+        assert_eq!(u.total("饭"), t.total("饭"));
+        assert_eq!(u.next_total("吃"), t.next_total("吃"));
     }
 
     /// 性能探针：测量 record 在不同词表规模下的单次耗时。

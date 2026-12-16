@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 #[allow(unused_imports)]
+use super::reading;
 use super::{is_valid_chinese_text, normalize_pinyin_for_storage};
 
 impl crate::engine::Engine {
@@ -123,14 +124,24 @@ impl crate::engine::Engine {
         } else {
             pinyin.map(|p| p.to_string())
         };
-        // 阴影原 pinyin（Option<&str>）为 Option<&str> 指向 owned 副本，下游零改动。
-        let pinyin: Option<&str> = pinyin_owned.as_deref();
+        // 完整读音（规则与边界见 reading.rs）：候选拼音可能是按键串
+        // 的切分——混合简拼 `junzixiey` 打出的「君子协议」带的是 "jun zi xie y"。下游
+        // （整句判定、拆词学习、绿词记忆、同音竞争、固化进 user_words）要的都是这个词
+        // **怎么念**，不是用户当时敲了什么：在这里一次补成完整全拼（"jun zi xie yi"）。
+        // 已完整的原值返回（硬拼的「美貌斌」仍记 mei mao bin）；输入习惯映射记的仍是
+        // 原始按键串，简拼再打照样出。
+        let pinyin_full: Option<String> = pinyin
+            .map(|p| self.full_reading(text, p.trim()))
+            .filter(|p| !p.is_empty());
+        // 阴影原 pinyin（Option<&str>）指向 owned 副本，下游零改动。
+        let pinyin: Option<&str> = pinyin_full.as_deref().or(pinyin_owned.as_deref());
 
         self.freq.record(text);
 
-        // 用户主动选字上屏 = 改主意了。若该词在黑名单（曾被 remove），复活它：
+        // 用户主动选字上屏 = 改主意了。若该词在本机黑名单里（曾被 remove），复活它：
         // 人的想法会变，主动选择说明又想要这个词，不应再屏蔽整句解码。
-        // 同时清除持久化黑名单（user_blacklist 表），让下次部署不再清理该词。
+        // 同时清掉本机库里的这一行。学习层文件里已收走的不受影响（别的机器也同步
+        // 了）。
         self.removed_texts.remove(text);
         if let Some(storage) = &mut self.storage {
             let _ = storage.remove_blacklist(text);
@@ -337,12 +348,17 @@ impl crate::engine::Engine {
                     // key = 原始 input（如"meifenzhong"），查询端用 seg.concat() 或整句 input 查。
                     // 第三元 = 学习时真实读音：提升/召回构造候选的 pinyin
                     // 及预编辑显示跟随首选都靠它（否则候选携带当选切分读音，文本自相矛盾）。
+                    // 第三元只存完整读音：补不出完整读音时存 None（查询端走文本反推/当选
+                    // 切分），不让按键串以「学习时读音」的身份被优先采用。
+                    let memo_reading = pinyin_to_store
+                        .clone()
+                        .filter(|p| reading::is_full_reading(&self.dict, text, p));
                     let entries = self.green_memo.entry(input.to_string()).or_default();
                     if let Some(slot) = entries.iter_mut().find(|(t, _, _)| t == text) {
                         slot.1 = computed;
-                        slot.2 = pinyin_to_store.clone();
+                        slot.2 = memo_reading.clone();
                     } else {
-                        entries.push((text.to_string(), computed, pinyin_to_store.clone()));
+                        entries.push((text.to_string(), computed, memo_reading.clone()));
                     }
                     // 双拼模式下额外用全拼拼音存一份（跨模式共享）：
                     // green_memo 记录的是"拼音组合→整句"语言层面的关联，与按键方式无关。
@@ -399,8 +415,9 @@ impl crate::engine::Engine {
                     if let Some(p) = pinyin_to_store.as_ref() {
                         // 字数==音节数守卫：错位拼音不入 user_words/Trie——
                         // "习惯惯"末字重复上屏的自我延续源头。
-                        if super::user_word_pinyin_matches(text, p) {
-                            self.record_user_word_pronunciation(text, p);
+                        if super::user_word_pinyin_matches(text, p)
+                            && self.record_user_word_pronunciation(text, p)
+                        {
                             self.pending_upserts.insert(text.to_string());
                         } else if force_solidify {
                             // 守卫拒绝显式固化也大声报（可观测性原则）
@@ -431,8 +448,10 @@ impl crate::engine::Engine {
                 // 字数==音节数守卫（重复上屏修复）：错位拼音不入
                 // user_words/Trie（同上方 solidify 分支）。
                 let is_system_word = self.dict.find_freq(p.as_str(), text).is_some();
-                if !is_system_word && super::user_word_pinyin_matches(text, &p) {
-                    self.record_user_word_pronunciation(text, &p);
+                if !is_system_word
+                    && super::user_word_pinyin_matches(text, &p)
+                    && self.record_user_word_pronunciation(text, &p)
+                {
                     self.pending_upserts.insert(text.to_string());
                 }
             } else if self.user_words.contains_key(text) {
@@ -970,13 +989,19 @@ impl crate::engine::Engine {
     /// 2. user_words 内存 + DB（用户自造词）
     /// 3. x1dict_words DB（系统词库真词，如「发想」是早期词表收录词条）
     /// 5. 频率模型（freq counts / recent_score / bigram）
-    /// 6. 持久化黑名单 user_blacklist（跨部署保留删除意图，部署合并用户数据时据此清理种子 DB）
+    /// 6. 写进本机库的 user_blacklist 表——**待洗的暂存**：启动时装进 removed_texts（洗之前
+    ///    重启也不回来）。部署时学习层工具把它收进各机器的文本文件，按它把种子的整词与
+    ///    词元关联洗掉（重新部署后的词库就是洗过的），装上新词库之后本机名单被清空。
+    ///    名单不进种子、不随发布、不在机器之间铺回。
     ///
-    /// 这样 DP 查 dict 根本查不到该词，不会再被选来拼绿词。
-    /// 黑名单仍保留作为额外保险（万一 DB 删除未持久化，黑名单兜底）。
+    /// 这样 DP 查 dict 根本查不到该词，不会再被选来拼绿词。组合出来的句子（不是词、
+    /// 也没有关联可删）在词库里没有可洗的对象：洗之前靠上面的名单不出现，洗过之后靠
+    /// 用户再删、再洗。
     ///
-    /// 复活机制：用户 commit 同文本时清除黑名单。但 x1dict_words 已删的词不会自动恢复
-    /// （需要重新导入词库）。这是用户明确删除的代价——删了就是真的没了。
+    /// 复活机制：用户 commit 同文本时清掉本机库里的这条记录，并解除屏蔽。已经收进
+    /// 学习层的（洗种子的依据），要恢复得从各机器的黑名单文件里删掉它再重投；
+    /// x1dict_words 已删的词不会自动恢复（按词库维护记录从历史种子恢复）。
+    /// 这是用户明确删除的代价——删了就是真的没了。
     pub fn remove(&mut self, text: &str) {
         // 1. 内存 Trie 删除（dict 是唯一查询 Trie，删了就查不到）
         self.dict.remove_by_text(text);
@@ -1052,7 +1077,14 @@ impl crate::engine::Engine {
 
         // 规范化输入：把多个连续空格压缩成一个，保留显式音节分隔。
         // 这样调用方无论传 "lai shuo" 还是 "laishuo"，Rust 都得到一致的 pinyin。
+        // normalize_pinyin_for_storage 对纯简拼输入是「每字符一节」（"jh" → "j h"）——
+        // 那是按键串不是读音。随后补成完整全拼（见 reading.rs）。
         let pinyin = normalize_pinyin_for_storage(input);
+        let pinyin = if pinyin.is_empty() {
+            pinyin
+        } else {
+            self.full_reading(text, &pinyin)
+        };
         if pinyin.is_empty() || pinyin.split_whitespace().next().is_none() {
             return;
         }
@@ -1072,7 +1104,10 @@ impl crate::engine::Engine {
 
         // 更新内存用户词库和 Trie；频率 +1 表示用户主动学过/用过。
         // 多读音共存：新读音追加，全部读音重建（不再冲掉旧读音）。
-        self.record_user_word_pronunciation(text, &pinyin);
+        // 补不出完整读音（字不在词库 / 键串与文本对不上）→ 不写入（见函数内注释）。
+        if !self.record_user_word_pronunciation(text, &pinyin) {
+            return;
+        }
         self.freq.record(text);
         self.pending_deletions.remove(text);
         self.pending_upserts.insert(text.to_string());
@@ -1147,10 +1182,22 @@ impl crate::engine::Engine {
     ///
     /// 两段式（每游程先切后写）：切词只借 `&self.dict`、写入走 `&mut self`——
     /// 同一函数内先后进行，无借用冲突；Commit 低频路径，FMM 成本 O(长度×12) 查表。
-    pub fn record_bigrams_from_text(&mut self, text: &str, weight: u32) {
+    ///
+    /// 返回本次**实际写入**的词对 `(prev, text, 实际增量)`，按写入顺序：跳过的对
+    /// （字+字 / 跨断点 / 会话封顶后增量为 0）
+    /// 不在返回里，被封顶截断的记截断后的量——调用方保存返回值，提交后立即退格
+    /// 时逐对 `revert_bigram`，恰好抵消本次写入、不多减别人的计数。mac 侧自己
+    /// 逐对调 `record_word_bigram_weighted` 并记录返回量，语义相同；不关心返回值
+    /// 的调用方直接丢弃即可。
+    pub fn record_bigrams_from_text(
+        &mut self,
+        text: &str,
+        weight: u32,
+    ) -> Vec<(String, String, u32)> {
         /// FMM 尝试的最长词字数（词库最长词上界；超长查表 miss 无副作用，成本 O(log N)）
         const MAX_WORD_CHARS: usize = 12;
 
+        let mut applied: Vec<(String, String, u32)> = Vec::new();
         let chars: Vec<char> = text.chars().collect();
         // 1) 按断点（非基本区汉字）切游程
         let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -1191,9 +1238,13 @@ impl crate::engine::Engine {
                 if a.chars().count() == 1 && b.chars().count() == 1 {
                     continue; // 字+字不记（粒度规则）
                 }
-                self.record_word_bigram_weighted(a, b, weight);
+                let w = self.record_word_bigram_weighted(a, b, weight);
+                if w > 0 {
+                    applied.push((a.clone(), b.clone(), w));
+                }
             }
         }
+        applied
     }
 
     /// 注入学习型排序器权重（训练后调用，运行时生效）。

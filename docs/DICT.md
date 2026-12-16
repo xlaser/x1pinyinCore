@@ -4,7 +4,7 @@
 
 ## 资产形态：种子 DB 即词库本体
 
-完整词库以 SQLite 单文件（`x1pinyin.db`，约 20.8 万词条 / 约 40MB）分发——
+完整词库以 SQLite 单文件（`x1pinyin.db`，约 18 万词条 / 约 33MB）分发——
 词库经长期维护演化为自有资产，**DB 文件本体即唯一权威**，不存在"从上游
 词表重建"的管线（历史导入链已移除）。
 
@@ -14,8 +14,7 @@
   下载 `x1pinyin.db`，放到 `x1core/assets/x1pinyin.db`；
 - 审计：SQLite 明文库，任何标准工具可查可 diff（见下文"审计速查"）；
 - 形态：VACUUM 归档后的单文件（无 `-wal`/`-shm` 边车依赖）；
-- 纯净性：发布版用户表为近似空态（`user_words` 仅少量测试残留、
-  `user_input_mappings` 为 0），不含任何真实用户输入历史。
+- 纯净性：发布版用户表全部为空（无用户词、无输入历史），不含任何真实用户数据。
 
 ## 数据来源口径
 
@@ -35,7 +34,7 @@
 
 - 表结构以代码为唯一权威：`x1core/src/storage/mod.rs`（DDL）与
   `x1core/src/storage/schema.rs`（结构版本三态校验：Ok / Legacy / Newer）。
-- 单库布局：用户表（`user_*`，12 张）+ 词库表（`x1dict_words` 等）+ 英文/中英
+- 单库布局：用户表（`user_*`，11 张）+ 词库表（`x1dict_words` 等）+ 英文/中英
   词表（`english_words` / `zh_en_words`）+ `db_meta`。
 - 双库分离布局（宿主可选）：`dict.db`（词库三表）+ `user.db`（用户表），
   见 `storage/split.rs`。

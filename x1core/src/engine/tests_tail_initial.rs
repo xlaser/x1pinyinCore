@@ -95,7 +95,18 @@ fn test_refinement_is_monotonic() {
 /// 对照分支：显式撇号 jisu'a 恒语气词语义（激素啊 可组）。
 #[test]
 fn test_trailing_vowel_syllable_keeps_partial_tail_behavior() {
-    let (db, engine) = seed_engine("tail_initial_vowel");
+    let db = seed_copy("tail_initial_vowel");
+    // 黑名单隔离：种子学习层里「啊」已被拉黑，而本测试校验的是「显式撇号 → 语气词语义」引擎机制，与黑名单
+    // 无关 → 只在副本里删掉黑名单行再开引擎（真实种子不动）。不加这一步时
+    // jisu'a 会把黑名单里的 啊 过滤掉，只剩「激素阿」。
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open seed copy");
+        conn.execute("DELETE FROM user_blacklist WHERE text='啊'", [])
+            .expect("clear 啊 from user_blacklist in seed copy");
+        let _ = conn.execute("DELETE FROM learn_user_blacklist WHERE text='啊'", []);
+    }
+    let mut engine = Engine::new_with_db(&db).expect("open seed copy");
+    engine.set_smart_word_zh_enabled(false);
     let cands = engine.process("jisua");
     let first = cands
         .first()

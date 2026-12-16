@@ -318,6 +318,30 @@ fn test_segmentation_follows_focused_candidate() {
         engine.syllable_segmentation("duandian").join("'"),
         "空候选拼音回退选举切分"
     );
+    // 手动 ' 分隔符不重复（bi 后打 ' 预上屏成 bi''）：
+    // 候选拼音是前缀、剩余部分以 ' 开头时，该 ' 的段界由 join 与前一音节之间
+    // 补上，切分结果的首个空段是重复的，必须去掉。
+    assert_eq!(
+        engine
+            .syllable_segmentation_for_candidate("bi'", "bi")
+            .join("'"),
+        "bi'",
+        "bi + ' 焦点候选 bi：显示一个撇号，不是 bi''"
+    );
+    assert_eq!(
+        engine
+            .syllable_segmentation_for_candidate("xi'a", "xi")
+            .join("'"),
+        "xi'a",
+        "分隔符在中间：xi + 'a 焦点候选 xi → xi'a，不是 xi''a"
+    );
+    assert_eq!(
+        engine
+            .syllable_segmentation_for_candidate("duandian", "duan di")
+            .join("'"),
+        "duan'di'an",
+        "剩余是字母时仍补撇号（既有行为不变）"
+    );
 
     seed_copy_cleanup(&db);
 }

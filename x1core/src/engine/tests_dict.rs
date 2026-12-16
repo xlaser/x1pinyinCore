@@ -44,6 +44,16 @@ fn test_system_word_not_duplicated_in_user_words() {
         eprintln!("[跳过] 种子 DB 无'不知道'，无法测系统词去重");
         return;
     }
+    // 前提显式化：本用例守护的是 **commit 路径**（提交系统词不写
+    // user_words），前提是该词事先不在 user_words 里。学过的系统词可能
+    // 随种子进入 user_words（实测 2713 行 100% 是系统词副本，「不知道」就在其中），
+    // 旧写法等于拿断言去赌「种子里恰好没有这个词」——种子一变就无规律变红。
+    // 词库按现行规则没有错，所以不删词，而是提交前把它
+    // 从引擎的用户词表拿掉，让断言只反映 commit 行为。期望值不变。
+    let pre_existing = engine.user_words.remove("不知道").is_some();
+    if pre_existing {
+        eprintln!("[前提] 种子 user_words 已含「不知道」（学过的系统词），提交前先移出");
+    }
     // commit 该系统词
     engine.commit("buzhidao", "不知道", Some("bu zhi dao"), true);
     // 系统词不应进 user_words
@@ -64,7 +74,7 @@ fn test_commit_word_weights_survive_restart() {
     std::fs::copy(seed, &tmp_path).expect("copy seed db");
 
     // 第一个 engine：在副本上 commit_with_solidify「输入法项目」并 flush。
-    // 4-8 字整句需 force_solidify 才固化进 user_words（固化规则 §4.3）。
+    // 4-8 字整句需 force_solidify 才固化进 user_words。
     {
         let mut e1 =
             Engine::new_with_db(tmp_path.to_str().unwrap()).unwrap_or_else(|_| Engine::new());
@@ -132,13 +142,15 @@ fn test_db_open_preserves_healthy_data() {
     let _ = std::fs::remove_file(&tmp);
 }
 
-/// 回归测试：用户删除的词持久化到 user_blacklist，跨重启/跨部署保留。
+/// 回归测试：用户删除的词持久化到本机库的 user_blacklist 表，跨重启装载，本机删过的
+/// 词 / 句重启后不复现。
 ///
-/// 若 removed_texts 只是内存 HashSet，重启即丢；部署脚本合并用户数据时
-/// 会把种子 DB 里的脏词带回来，删除过的垃圾词每次部署又出现。
+/// Bug 历史：removed_texts 只是内存 HashSet，重启就丢。用户删除的垃圾词每次重启又出现。
 ///
-/// 处理：新增 user_blacklist 表，remove() 写入持久化黑名单，
-/// new_with_db 启动时加载，部署合并时跳过黑名单词。
+/// 演进：新增 user_blacklist 表，remove() 写入，new_with_db 启动时装载进
+/// removed_texts。黑名单是**待洗的暂存**——部署时按它洗种子（整词
+/// 与词元关联），装上洗过的词库之后本机名单被清空；名单不进种子、
+/// 不随发布、不在机器之间铺回。洗之前，本机名单照旧装载（本条守护的就是这一段）。
 #[test]
 fn test_blacklist_persists_across_restart() {
     crate::test_tmp::require_seed_db();
@@ -151,7 +163,7 @@ fn test_blacklist_persists_across_restart() {
     let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
     std::fs::copy(seed, &tmp).expect("copy seed db");
 
-    // 第一个 engine：learn 一个词，然后 remove 它
+    // 第一个 engine：learn 一个词，然后 remove 它；再删一个整句解码拼出来的组合句
     {
         let mut e1 = Engine::new_with_db(tmp.to_str().unwrap()).unwrap();
         e1.learn("测试脏词", "ce shi zang ci");
@@ -162,25 +174,45 @@ fn test_blacklist_persists_across_restart() {
             "remove 后应从 user_words 删除"
         );
         assert!(e1.removed_texts.contains("测试脏词"), "应进会话级黑名单");
+        e1.remove("三七二十一");
         e1.flush().ok();
     }
 
-    // 重启：黑名单应保留
-    let engine2 = Engine::new_with_db(tmp.to_str().unwrap()).unwrap();
+    // 重启：本机库的黑名单装载回来
+    let mut engine2 = Engine::new_with_db(tmp.to_str().unwrap()).unwrap();
     assert!(
         engine2.removed_texts.contains("测试脏词"),
-        "持久化黑名单应跨重启保留（user_blacklist 表）"
+        "持久化黑名单应跨重启保留（本机库的 user_blacklist 表）"
+    );
+    assert!(
+        engine2.removed_texts.contains("三七二十一"),
+        "组合句不是词、词库里没有可删的对象，只能靠本机名单——重启后同样要装载"
     );
     assert!(
         !engine2.user_words.contains_key("测试脏词"),
         "删除的词不应在 user_words 里"
     );
+    assert!(
+        !engine2
+            .process("ceshizangci")
+            .iter()
+            .any(|c| c.text.as_ref() == "测试脏词"),
+        "重启后删掉的词照样查不到"
+    );
+    let first = engine2
+        .process("sanqieryishiyi")
+        .first()
+        .map(|c| c.text.to_string());
+    assert_ne!(
+        first.as_deref(),
+        Some("三七二十一"),
+        "重启后删过的组合句不能又排回首选"
+    );
 
     // commit 复活：清除黑名单
-    let mut engine3 = engine2;
-    engine3.commit("ceshizangci", "测试脏词", Some("ce shi zang ci"), true);
+    engine2.commit("ceshizangci", "测试脏词", Some("ce shi zang ci"), true);
     assert!(
-        !engine3.removed_texts.contains("测试脏词"),
+        !engine2.removed_texts.contains("测试脏词"),
         "commit 后应清除黑名单（复活机制）"
     );
 
@@ -239,6 +271,28 @@ fn test_export_import_user_dict_tsv() {
         .process("houxuankuang")
         .iter()
         .any(|c| c.text.as_ref() == "候选框"));
+}
+
+#[test]
+fn test_import_user_dict_tsv_skips_standard_header() {
+    for header in [
+        "词语\t拼音\t频率",
+        "text\tpinyin\tfreq",
+        "simplified\tpinyin\tfreq",
+    ] {
+        let mut engine = Engine::new();
+        let tsv = format!("{}\n广州\tguang zhou\t100\n", header);
+        let imported = engine.import_user_dict_tsv(&tsv, false).unwrap();
+
+        assert_eq!(imported, 1, "表头不应计入导入条目：{}", header);
+        assert_eq!(
+            engine.user_words.len(),
+            1,
+            "表头不应进入用户词库：{}",
+            header
+        );
+        assert!(engine.user_words.contains_key("广州"));
+    }
 }
 
 #[test]

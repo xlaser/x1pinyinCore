@@ -79,6 +79,49 @@ pub const ALL_SYMBOLS: &[&str] = &[
 /// 日期时间（/date /time /week）由 Swift 端单独处理，不在此表。
 pub const SYMBOL_TABLE: &[(&str, &[&str])] = &[("fh", ALL_SYMBOLS)];
 
+// ---------------------------------------------------------------------------
+// 面板分组（符号/表情分类面板）
+// ---------------------------------------------------------------------------
+
+/// 面板分组（名称 / 拼音别名 / 条目数），顺序与 [`ALL_SYMBOLS`] 一致。
+///
+/// 数量 = 该组在扁平表里的连续条目数（分组边界与上方分节注释对齐）；
+/// 改表（加/删/挪条目）必须同步这里——`test_symbol_group_counts_match_table`
+/// 守护总数与逐项覆盖。别名只用于面板内打字过滤（输入 `huobi` 收窄到货币组），
+/// **不是斜杠触发词**（不新增 /sx /jt 等分类触发词）。
+pub const SYMBOL_GROUPS: &[(&str, &str, usize)] = &[
+    ("常用标点", "biaodian", 10),
+    ("括号引号", "kuohao", 18),
+    ("圆圈数字", "xuhao", 31),
+    ("点号数字", "dianhao", 20),
+    ("罗马数字", "luoma", 22),
+    ("数学运算", "shuxue", 34),
+    ("箭头方向", "jiantou", 23),
+    ("图形星形", "tuxing", 48),
+    ("货币符号", "huobi", 12),
+    ("度数单位", "danwei", 22),
+    ("希腊字母", "xila", 48),
+    ("制表线框", "zhibiao", 37),
+    ("中式装饰", "zhuangshi", 4),
+    ("音乐棋牌", "yinyue", 18),
+    ("表情装饰", "biaoqing", 27),
+];
+
+/// 按 [`SYMBOL_GROUPS`] 切出分组视图（面板/导出工具用）。
+pub fn symbol_groups() -> Vec<(&'static str, &'static str, &'static [&'static str])> {
+    let mut out = Vec::with_capacity(SYMBOL_GROUPS.len());
+    let mut start = 0usize;
+    for &(name, alias, count) in SYMBOL_GROUPS {
+        let end = (start + count).min(ALL_SYMBOLS.len());
+        if start > end {
+            break;
+        }
+        out.push((name, alias, &ALL_SYMBOLS[start..end]));
+        start = end;
+    }
+    out
+}
+
 /// 按触发词查符号列表。返回 None 表示无匹配（走正常拼音路径）。
 ///
 /// 精确匹配 key（如 "fh"），不做模糊匹配（避免误触发）。
@@ -150,5 +193,22 @@ mod tests {
         assert!(first10.contains(&"、"), "前10应含「、」");
         assert!(first10.contains(&"，"), "前10应含「，」");
         assert!(first10.contains(&"。"), "前10应含「。」");
+    }
+
+    #[test]
+    fn test_symbol_group_counts_match_table_and_cover_all() {
+        // 面板分组是显式数据（不是源码注释）：总数必须与扁平表一致。
+        let sum: usize = SYMBOL_GROUPS.iter().map(|(_, _, n)| *n).sum();
+        assert_eq!(sum, ALL_SYMBOLS.len(), "分组条目数之和必须等于符号总数");
+        for (name, alias, count) in SYMBOL_GROUPS {
+            assert!(!name.is_empty(), "分组名不能为空");
+            assert!(!alias.is_empty(), "分组拼音别名不能为空（面板打字过滤用）");
+            assert!(*count > 0, "分组 {name} 不能是空组");
+        }
+        let mut flat: Vec<&str> = Vec::new();
+        for (_, _, items) in symbol_groups() {
+            flat.extend_from_slice(items);
+        }
+        assert_eq!(flat, ALL_SYMBOLS, "分组切分必须逐项覆盖整表且顺序不变");
     }
 }

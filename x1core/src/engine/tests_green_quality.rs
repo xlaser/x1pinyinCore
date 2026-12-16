@@ -544,6 +544,32 @@ fn test_green_threshold_low_accept() {
 
 /// second_green_picks 采集：用户 commit 的 text 恰为
 /// process 结果里**第二位**绿词（is_sentence 候选按显示序的第 2 个）时计数。
+/// second_green_picks 用例的输入：取「当前种子下能出 ≥2 条绿词」的第一个。
+///
+/// 这组用例只守护计数器逻辑，不守护种子内容。种子维护会让单个输入的第二条
+/// 绿词消失——生成式剪枝删掉「讨论一下」后，原输入
+/// taolunyixiawenti 只剩「讨论以下问题」一条。候选按序探测，原输入排第一
+/// （种子恢复时自动用回）；全部落空才判前置失败。
+fn input_with_two_greens(engine: &mut Engine) -> &'static str {
+    const INPUTS: &[&str] = &[
+        "taolunyixiawenti",
+        "nizhidaoxianzaijidianma",
+        "qingwenzheigewentizenmejieju",
+    ];
+    for input in INPUTS {
+        engine.clear_context();
+        let greens = engine
+            .process(input)
+            .iter()
+            .filter(|c| c.is_sentence)
+            .count();
+        if greens >= 2 {
+            return input;
+        }
+    }
+    panic!("前置：候选输入都出不了 ≥2 条绿词：{INPUTS:?}");
+}
+
 /// 两个引擎各自只做一次 commit（与用户看到的 process 状态一致，避免学习
 /// 写入改变重算序导致断言漂移）。
 #[test]
@@ -551,7 +577,7 @@ fn test_second_green_pick_collected_on_commit() {
     let seed = super::tests_query::seed_copy("sgp1");
     let mut engine = Engine::new_with_db(&seed).unwrap();
     engine.set_green_candidate_count(2);
-    let input = "taolunyixiawenti";
+    let input = input_with_two_greens(&mut engine);
     let cands = engine.process(input);
     let greens: Vec<&Candidate> = cands.iter().filter(|c| c.is_sentence).collect();
     assert!(
@@ -576,7 +602,7 @@ fn test_first_green_pick_not_counted_as_second() {
     let seed = super::tests_query::seed_copy("sgp2");
     let mut engine = Engine::new_with_db(&seed).unwrap();
     engine.set_green_candidate_count(2);
-    let input = "taolunyixiawenti";
+    let input = input_with_two_greens(&mut engine);
     let cands = engine.process(input);
     let greens: Vec<&Candidate> = cands.iter().filter(|c| c.is_sentence).collect();
     assert!(greens.len() >= 2, "前置：需要 ≥2 条绿词");
@@ -598,7 +624,7 @@ fn test_second_green_picks_persist_across_flush() {
     let seed = super::tests_query::seed_copy("sgp3");
     let mut engine = Engine::new_with_db(&seed).unwrap();
     engine.set_green_candidate_count(2);
-    let input = "taolunyixiawenti";
+    let input = input_with_two_greens(&mut engine);
     let cands = engine.process(input);
     let greens: Vec<&Candidate> = cands.iter().filter(|c| c.is_sentence).collect();
     assert!(greens.len() >= 2, "前置：需要 ≥2 条绿词");

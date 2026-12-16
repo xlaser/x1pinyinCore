@@ -9,6 +9,7 @@
 //!   ② seed bigram 磁盘缓存预置（与 dict.db 同目录；缺省仅省首启重建）
 //!      + x1grammar.bin 微型语法模型预置（同目录；model_hash 门控 + 原子替换）
 //!   ③ 旧单库 x1pinyin.db → user.db 一次性迁移（零搬运 + 旧库改名保留）
+//!   ③b 学习成果层铺回（种子带学习专表时，按主键补进本机学习库；只补缺失）
 //!   ④ Engine::open_split(dict, user)
 //! ```
 //!
@@ -122,6 +123,24 @@ pub unsafe extern "C" fn x1_engine_new_split(
         if let Err(e) = Storage::migrate_split_user_db_if_needed(&user_db, &legacy) {
             eprintln!("[split] 用户库迁移失败（回退合并模式）: {}", e);
             return core::ptr::null_mut();
+        }
+        // ③b 学习成果层铺回：种子带学习专表时，把随包的学习
+        // 数据按主键补进本机学习库，已有的键不动。**必须在 ④ 之前**——引擎启动时
+        // 一次性把学习表读进内存，之后的落盘以内存为准，会删掉它不知道的行。
+        // 失败不阻塞引导：本机照常运行，下次启动重试。门控通过时不打日志（每次
+        // 正常启动都会走到这里）。
+        match crate::storage::learning_layer::spread_learning_layer(&seed, &user_db) {
+            Ok(rep) if rep.skipped => {}
+            Ok(rep) => eprintln!(
+                "[split] 学习成果层已铺回: {:?}{}",
+                rep.inserted,
+                if rep.created_user_db {
+                    "（新建 user.db）"
+                } else {
+                    ""
+                }
+            ),
+            Err(e) => eprintln!("[split] 学习成果层铺回失败（不影响启动，下次重试）: {}", e),
         }
         // ④ 打开双库（缺失的 user.db 会按用户角色 schema 新建）
         match Engine::open_split(
@@ -442,6 +461,84 @@ mod tests {
             "无资产 → 引擎空模型降级（老部署常态）"
         );
         unsafe { drop(Box::from_raw(p)) };
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 学习成果层铺回：引导链在引擎加载之前把种子专表补进
+    /// 本机学习库。守护两点——① 铺回发生在引擎加载之前：引擎的落盘以内存为准，
+    /// 铺回的行若不在内存里，一落盘就会被删掉；② 清空后重新引导能重铺。
+    #[test]
+    fn learning_layer_spread_before_engine_loads() {
+        let seed_src = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/x1pinyin.db");
+        let dir = temp("learning");
+        let seed = dir.join("seed.db");
+        // 真实种子的副本，追加一组学习专表与版本号
+        std::fs::copy(seed_src, &seed).unwrap();
+        {
+            let c = rusqlite::Connection::open(&seed).unwrap();
+            c.execute_batch(crate::storage::learning_layer::SCHEMA_LEARNING_LAYER)
+                .unwrap();
+            c.execute(
+                "INSERT OR REPLACE INTO learn_user_counts (text, count, updated_at)
+                 VALUES ('你好', 7, 1)",
+                [],
+            )
+            .unwrap();
+            // 黑名单不再写专表：它只当清理指令，不随包、不铺回
+            c.execute(
+                "INSERT OR REPLACE INTO db_meta(key, value)
+                 VALUES('learning_layer_hash', 'deadbeefcafe0001')",
+                [],
+            )
+            .unwrap();
+        }
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let boot = |data: &std::path::Path| unsafe {
+            let p = x1_engine_new_split(
+                c(data.to_str().unwrap()).as_ptr(),
+                c(seed.to_str().unwrap()).as_ptr(),
+            );
+            assert!(!p.is_null(), "带学习层的种子引导应成功");
+            (&mut *p).inner.flush().unwrap();
+            drop(Box::from_raw(p));
+        };
+        let scalar = |sql: &str| -> rusqlite::types::Value {
+            rusqlite::Connection::open(data.join("user.db"))
+                .unwrap()
+                .query_row(sql, [], |r| r.get::<_, rusqlite::types::Value>(0))
+                .unwrap()
+        };
+
+        boot(&data);
+        assert_eq!(
+            scalar("SELECT count FROM user_counts WHERE text='你好'"),
+            rusqlite::types::Value::Integer(7),
+            "选词计数应已铺回，且落盘后仍在——说明引擎加载发生在铺回之后"
+        );
+        // 黑名单不铺回：种子与用户机器上都不带运行时名单。真实种子的
+        // user_blacklist 表里可能有老规则留下的行，它们不该出现在新建的本机库里。
+        assert_eq!(
+            scalar("SELECT COUNT(*) FROM user_blacklist"),
+            rusqlite::types::Value::Integer(0)
+        );
+        assert_eq!(
+            scalar("SELECT value FROM db_meta WHERE key='learning_spread_hash'"),
+            rusqlite::types::Value::Text("deadbeefcafe0001".into())
+        );
+
+        // 清空后重新引导：行数变少 → 重铺
+        rusqlite::Connection::open(data.join("user.db"))
+            .unwrap()
+            .execute("DELETE FROM user_counts", [])
+            .unwrap();
+        boot(&data);
+        assert_eq!(
+            scalar("SELECT count FROM user_counts WHERE text='你好'"),
+            rusqlite::types::Value::Integer(7),
+            "清空后应重新铺回"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

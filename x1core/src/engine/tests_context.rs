@@ -1823,6 +1823,44 @@ fn test_consecutive_same_word_suppressed() {
     );
 }
 
+/// [纠错撤销·文本内词对（Windows 服务接入）] record_bigrams_from_text
+/// 返回本次**实际写入**的词对与增量：跳过的（字+字 / 跨断点 / 封顶后为 0）不在
+/// 返回里，封顶截断的记截断后的量——服务端提交后立即退格时按返回值逐对
+/// revert_bigram，恰好抵消本次写入。
+#[test]
+fn test_record_bigrams_from_text_returns_applied_pairs() {
+    let mut engine = Engine::new();
+    engine.dict.insert("bai wei", "掰蔚", 1000, true);
+    engine.dict.insert("beng xi", "甭曦", 1000, true);
+
+    // 我|你|掰蔚，甭曦：字+字跳过、跨标点不配对 → 只写入 (你,掰蔚)
+    let applied = engine.record_bigrams_from_text("我你掰蔚，甭曦", 1);
+    assert_eq!(
+        applied,
+        vec![("你".to_string(), "掰蔚".to_string(), 1u32)],
+        "只返回实际写入的对与增量"
+    );
+    // 按返回值逐对回滚 → 计数归零（不多不少）
+    for (p, t, w) in &applied {
+        assert!(engine.revert_bigram(p, t, *w));
+    }
+    assert_eq!(engine.bigram_count_for_test("你", "掰蔚"), 0, "回滚后归零");
+
+    // 会话封顶（同一对每会话最多 SESSION_BIGRAM_CAP = 5）：weight=3 三次 → 3、2、0
+    let a1 = engine.record_bigrams_from_text("掰蔚甭曦", 3);
+    let a2 = engine.record_bigrams_from_text("掰蔚甭曦", 3);
+    let a3 = engine.record_bigrams_from_text("掰蔚甭曦", 3);
+    let w = |v: &[(String, String, u32)]| v.first().map(|x| x.2).unwrap_or(0);
+    assert_eq!(w(&a1), 3, "首次全额写入");
+    assert_eq!(w(&a2), 2, "第二次被封顶截断，返回截断后的量");
+    assert!(a3.is_empty(), "封顶后增量为 0，不进返回");
+    assert_eq!(
+        engine.bigram_count_for_test("掰蔚", "甭曦"),
+        5,
+        "实际累计 = 返回值之和（封顶 5）"
+    );
+}
+
 /// [连续同词抑制 · trigram + learn 路径] A,B,B 中第二个 B 不产生 (A,B,B)
 /// trigram；learn 连续同词同样不记 bigram。
 #[test]

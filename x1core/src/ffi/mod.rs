@@ -26,6 +26,9 @@ use crate::engine::Engine;
 // 子模块声明（从 ffi.rs 拆出）。
 pub(crate) mod config;
 mod dict_admin;
+/// 扩展词库 FFI：mac 进程内引擎的
+/// 分类与词条管理入口 + 重算子进程用的纯函数入口。Windows 不经本模块（设置程序直连数据库）。
+mod ext_dict;
 mod learning;
 /// 自定义短语管理 FFI（增删改查与导入导出，供词库管理器来源页调用）。
 mod phrases;

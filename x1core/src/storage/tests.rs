@@ -1192,7 +1192,7 @@ fn test_wal_tuning_pragmas_applied() {
     let dir = crate::test_tmp::dir().join(format!("x1pinyin_walp_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let conn = Storage::open_raw(&dir.join("wal.db")).unwrap();
+    let conn = Storage::open_raw(&dir.join("wal.db"), None).unwrap();
     let num = |p: &str| -> i64 {
         conn.query_row(&format!("PRAGMA {}", p), [], |r| r.get(0))
             .unwrap()
@@ -1303,4 +1303,89 @@ fn test_sync_pos_tables_from_builtin() {
     assert!(func > 0, "x1func_ctx 未同步");
     drop(s);
     crate::engine::tests_query::seed_copy_cleanup(&db);
+}
+
+#[test]
+fn test_content_hash_covers_pattern_tables() {
+    // 两张规则表参与内容哈希：改一行规则、改一个词表词，哈希都必须变
+    let storage = Storage::open_memory().expect("open memory");
+    storage.ensure_grammar_tables().expect("ensure");
+    let before = storage.x1dict_content_hash().expect("hash");
+    storage
+        .conn()
+        .execute(
+            "INSERT INTO x1pattern(name, seq, comp, bonus, enabled) VALUES ('r1', '一 | 就', 7, 3, 1)",
+            [],
+        )
+        .expect("insert rule");
+    let after_rule = storage.x1dict_content_hash().expect("hash");
+    assert_ne!(before, after_rule, "改规则必须改哈希");
+    storage
+        .conn()
+        .execute(
+            "INSERT INTO x1pattern_set(set_name, word) VALUES ('numeral', '一')",
+            [],
+        )
+        .expect("insert set");
+    let after_set = storage.x1dict_content_hash().expect("hash");
+    assert_ne!(after_rule, after_set, "改词表必须改哈希");
+}
+
+/// `set_user_metas`（落盘写放大优化）：同一事务批量写用户侧
+/// db_meta，且值未变的键跳过——此前 `flush` 逐键各开一个 autocommit 事务，
+/// WAL 模式下等于把 db_meta 同一页整页重写三遍。
+#[test]
+fn test_set_user_metas_batch_and_skip_unchanged() {
+    let dir = crate::test_tmp::dir().join(format!(
+        "x1pinyin_user_metas_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("user.db");
+    let mut s = Storage::open(&path).expect("open");
+
+    // 首写：三个键全部插入
+    assert_eq!(
+        s.set_user_metas(&[("a", "1"), ("b", "2"), ("c", "3")])
+            .expect("first"),
+        3,
+        "首写三键全部插入"
+    );
+    assert_eq!(s.get_user_meta("a").expect("get").as_deref(), Some("1"));
+    assert_eq!(s.get_user_meta("b").expect("get").as_deref(), Some("2"));
+    assert_eq!(s.get_user_meta("c").expect("get").as_deref(), Some("3"));
+
+    // 同值重写：零写入（WAL 模式下每次写入都是整页重写）
+    assert_eq!(
+        s.set_user_metas(&[("a", "1"), ("b", "2"), ("c", "3")])
+            .expect("same"),
+        0,
+        "值未变不得产生写入"
+    );
+
+    // 只改一个键：只写那一行
+    assert_eq!(
+        s.set_user_metas(&[("a", "1"), ("b", "9"), ("c", "3")])
+            .expect("one"),
+        1,
+        "只写变化的键"
+    );
+    assert_eq!(s.get_user_meta("b").expect("get").as_deref(), Some("9"));
+    assert_eq!(s.get_user_meta("a").expect("get").as_deref(), Some("1"));
+
+    // 空列表 no-op；空串值是合法值（context_snapshot 空栈）
+    assert_eq!(s.set_user_metas(&[]).expect("empty"), 0);
+    assert_eq!(s.set_user_metas(&[("d", "")]).expect("new empty"), 1);
+    assert_eq!(s.get_user_meta("d").expect("get").as_deref(), Some(""));
+
+    // 重开后值仍在
+    drop(s);
+    let s2 = Storage::open(&path).expect("reopen");
+    assert_eq!(s2.get_user_meta("c").expect("get").as_deref(), Some("3"));
+    drop(s2);
+    let _ = std::fs::remove_dir_all(&dir);
 }

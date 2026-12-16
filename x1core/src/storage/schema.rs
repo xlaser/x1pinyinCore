@@ -22,7 +22,9 @@ pub const USER_SCHEMA_VERSION: u32 = 1;
 /// 当前期望的 dict.db 结构版本。
 pub const DICT_SCHEMA_VERSION: u32 = 1;
 
-/// user.db 应存在的表（USER_TABLES 全量 + 运行时表；db_meta 恒有）。
+/// user.db 应存在的表（USER_TABLES 全量；db_meta 恒有）。
+///
+/// 只加表不动 `USER_SCHEMA_VERSION`：调高之后旧版程序会把学习库改名隔离再重建。
 pub const USER_EXPECTED_TABLES: &[&str] = &[
     "user_words",
     "user_input_mappings",
@@ -36,6 +38,8 @@ pub const USER_EXPECTED_TABLES: &[&str] = &[
     "user_english_counts",
     "competition",
     "competition_totals",
+    "user_x1dict_edits",
+    "learning_spreaded",
 ];
 
 /// dict.db 应存在的表。

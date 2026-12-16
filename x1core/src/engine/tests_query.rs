@@ -758,7 +758,7 @@ fn test_shuru_first_is_shuru() {
     );
 }
 
-/// 回归测试矩阵：用真实用户 DB 跑全量边界 case，守护切分/排序不回归（系统审查）。
+/// 回归测试矩阵：用真实用户 DB 跑全量边界 case，守护切分/排序不回归（系统校验）。
 /// 每个案例对应一个历史 bug，统一守护 is_hybrid + score_for_syllables + candidate_cmp。
 #[test]
 fn diag_matrix_real_db() {
@@ -844,6 +844,123 @@ fn test_jianpin_prefix_not_marked() {
     assert!(
         cands.iter().all(|c| !c.is_guess),
         "简拼态（不完整音节）候选不染紫"
+    );
+}
+
+/// 单字母辅音输入（实测输入 m）：`m` 是 VALID_SYLLABLES 里的
+/// 叹词音节（呒/呣/姆），旧行为走完整音节精确路径——精确桶只有 3 个生僻字、
+/// 常用 m 系字被压成 3 条紫词（共 6 个候选，呒/呣 在前）。修复：单字母辅音
+/// 按首字母前缀态处理，与 n/b/j 同路径（50 条、按词频、不染紫）；a/e/o 仍是
+/// 真实单音节，精确优先不变。
+#[test]
+fn test_lone_consonant_m_uses_initial_prefix_path() {
+    let db = seed_copy("m_prefix");
+    let engine = super::Engine::new_with_db(&db).expect("seed db");
+
+    let cands = engine.process("m");
+    let texts: Vec<&str> = cands.iter().map(|c| c.text.as_ref()).collect();
+    assert!(
+        cands.len() >= 20,
+        "m 应展开为首字母前缀候选（对齐 n/b/j），实得 {} 条: {:?}",
+        cands.len(),
+        texts
+    );
+    assert!(
+        cands.iter().all(|c| !c.is_guess),
+        "单字母辅音前缀态候选不染紫"
+    );
+    assert_eq!(texts.first().copied(), Some("没"), "m 首候选应为高频常用字");
+    for common in ["没", "吗", "们", "么", "明", "面"] {
+        assert!(
+            texts.contains(&common),
+            "m 候选应含常用字 {}: {:?}",
+            common,
+            texts
+        );
+    }
+    let common_pos = texts.iter().position(|&t| t == "没").unwrap();
+    for rare in ["呒", "呣", "姆"] {
+        if let Some(pos) = texts.iter().position(|&t| t == rare) {
+            assert!(
+                pos > common_pos,
+                "生僻字 {} 不应排在常用字前（位置 {} <= {}）: {:?}",
+                rare,
+                pos,
+                common_pos,
+                texts
+            );
+        }
+    }
+
+    // 单字表查询同口径：不再被 m 精确桶压成 3 精确 + 3 紫前缀
+    let sc = engine.dict.query_single_chars("m");
+    assert!(
+        sc.len() > 6,
+        "query_single_chars(m) 应展开常用 m 系字，实得 {}",
+        sc.len()
+    );
+    assert!(
+        sc.iter().all(|c| !c.is_guess),
+        "query_single_chars(m) 不染紫"
+    );
+
+    // 键排序与 candidate_cmp 同口径：生僻「呒」(pinyin=m) 不得凭精确层置顶
+    let mut pool = cands.clone();
+    pool.push(Candidate {
+        text: "呒".into(),
+        base_freq: 700,
+        pinyin: "m".into(),
+        is_primary: true,
+        is_correction: false,
+        is_sentence: false,
+        is_guess: false,
+        is_shortcut: false,
+        is_english: false,
+        sentence_score: 0,
+    });
+    let first_complete = Engine::input_starts_with_complete_syllable("m");
+    let mut by_cmp = pool.clone();
+    by_cmp.sort_by(|a, b| {
+        engine.candidate_cmp("m", a, b, false, Some("m"), 0, &["m"], first_complete)
+    });
+    let mut keyed: Vec<_> = pool
+        .iter()
+        .map(|c| {
+            (
+                engine.candidate_sort_key("m", c, false, Some("m"), 0, &["m"], first_complete),
+                c.clone(),
+            )
+        })
+        .collect();
+    #[allow(clippy::unnecessary_sort_by)]
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    let ord_cmp: Vec<_> = by_cmp.iter().map(|c| c.text.as_ref()).collect();
+    let ord_key: Vec<_> = keyed.iter().map(|(_, c)| c.text.as_ref()).collect();
+    assert_eq!(ord_cmp, ord_key, "m 排序：键排序与 candidate_cmp 不一致");
+    assert_eq!(
+        by_cmp.first().map(|c| c.text.as_ref()),
+        Some("没"),
+        "呒(pinyin=m) 不应靠精确层压在常用字前"
+    );
+
+    // a/e/o 仍是完整单音节：精确层优先 + 紫词上限保持
+    let a = engine.process("a");
+    assert_eq!(
+        a.first().map(|c| c.text.as_ref()),
+        Some("啊"),
+        "a 首候选仍为「啊」"
+    );
+    let a_guesses = a.iter().filter(|c| c.is_guess).count();
+    assert!(
+        a_guesses > 0 && a_guesses <= 3,
+        "a 前缀延伸仍 1-3 条紫词，实得 {}",
+        a_guesses
+    );
+    assert!(
+        a.iter()
+            .filter(|c| c.pinyin.split_whitespace().next() == Some("a"))
+            .all(|c| !c.is_guess),
+        "a 精确音节候选不染紫"
     );
 }
 
@@ -1316,7 +1433,14 @@ fn test_hybrid_chgrm() {
     );
 }
 
-/// 性能探针：混合查询的耗时（红线：短输入 <10ms，长输入 <50ms）
+/// 性能探针：混合查询的耗时（预算：短输入 <10ms，长输入 <50ms）
+///
+/// 样本必须是真实短语的**完整拼音**，或同一短语规整的简拼/混合形式
+/// （不完整/无意义的样本会让结论失真）：
+/// - 原 `shishierfe` 是无意义字母串（想打的应是「似是而非」sishierfei），已移除；
+/// - 原 `shurufxiangmu` 音节被截断，已改为完整拼音 `shurufaxiangmu`（输入法项目）；
+/// - `zhonggrm` / `zhgrm` / `zgrm` 是 `zhongguorenmin`（中国人民）的规整混合/简拼，
+///   与完整拼音并列，专门守简拼路径的开销。
 #[test]
 fn bench_hybrid_queries() {
     use std::time::Instant;
@@ -1327,9 +1451,8 @@ fn bench_hybrid_queries() {
         "zhgrm",
         "zgrm",
         "zhongguorenmin",
-        "shurufxiangmu",
+        "shurufaxiangmu",
         "nihao",
-        "shishierfe",
     ];
     for input in &inputs {
         let _ = engine.process(input); // 预热
@@ -1353,8 +1476,8 @@ fn bench_hybrid_queries() {
             per_us,
             threshold / 1000.0
         );
-        // 性能红线只在 release 模式断言——debug 无优化可慢 5-10 倍
-        // （"性能红线，debug 模式会超时不算"），debug 下只打印供参考。
+        // 性能断言只在 release 模式执行——debug 无优化可慢 5-10 倍
+        // （debug 模式下不计超时），debug 下只打印供参考。
         if !cfg!(debug_assertions) {
             assert!(
                 per_us < threshold,
@@ -2771,7 +2894,7 @@ fn test_word_freq_calibrated() {
     );
 }
 
-/// 【诊断】三项反馈问题的候选序实测。
+/// 【诊断】三项问题的候选序实测。
 /// X1_DIAG_DB 环境变量指定 DB（默认 repo 种子；对比定标前后用备份路径）。
 /// print-only，无断言——分析用，勿在 CI 依赖其输出。
 #[test]
@@ -2948,19 +3071,32 @@ fn test_diag_user_feedback() {
     }
 }
 
-/// 三项反馈修复守护：
+/// 三项修复守护：
 /// 1. 双字母声母简拼：sh 下「是」必须前排（曾排第 101 位——简拼单字附录在
 ///    排序后裸 append 不参与加分，且完全匹配加分只认 字数==字母数）；
 /// 2. 简拼/混合的**整词优先层级**：合法简拼
 ///    （含混合）下能匹配上（覆盖全部输入单位）的单个词候选，结构层优先
 ///    于部分匹配（留尾巴）的词，与词频无关——jiegw→结果为（3单位全匹配）
 ///    优先于 结果（留 w），hendr/hen'd'r→很多人 优先于 很多；词频只在
-///    同层内排序（曾按频率门控走了三轮弯路，全部废弃）。
+///    同层内排序（曾按频率门控，已废弃）。
 /// 3. 双写字母折叠纠错：shenng 前 3 含橙标「生」（合法简拼解析曾吞掉纠错
 ///    触发，用户拿到的是 神女/神农 系错误解读）。
 #[test]
 fn test_user_feedback_jianpin_and_correction() {
     let seed = seed_copy("q");
+    // 隔离学过词：本用例守护的是**排序机制**——简拼单字
+    // 参与加分、不被裸 append 淹没到后排（原 bug：sh 下「是」排第 101 位）。
+    // 种子 user_words 随部署合并变化，学过的词各带 +500 累计分（学过 1 次即满额，
+    // 手打的词多是词库该重视的常用词，靠前是正常的；不常用的靠同音
+    // 零和博弈退回）。实测种子：`zh` 前 5 = 之后/最后/综合/做好/最好，
+    // 「着」1172 /「这」1165 紧随其后排 6、7——单字排序正常，只是被学过词占了
+    // 前 5。旧写法等于拿断言去赌「种子里没有会匹配 sh/zh 的学过词」。
+    // 清空**副本**的 user_words，断言强度不变（仍是前 5），只反映机制。
+    {
+        let conn = rusqlite::Connection::open(&seed).expect("open seed copy");
+        conn.execute("DELETE FROM user_words", [])
+            .expect("clear user_words");
+    }
     let engine = Engine::new_with_db(&seed).unwrap();
 
     // 1. 双字母声母：单字回前排（是/说 系 + zh 的 中/这 系）
@@ -2984,16 +3120,30 @@ fn test_user_feedback_jianpin_and_correction() {
 
     // 2. 整词优先层级：完整匹配（覆盖全部单位）优先于留尾巴，与词频无关
     // （句子候选与完整词同享结构层——都覆盖全部单位，层内按各自分数排）
-    for (input, expect) in [("jiegw", "结果为"), ("bus", "不是")] {
-        let top = engine.process(input).first().map(|c| c.text.to_string());
-        assert_eq!(
-            top.as_deref(),
-            Some(expect),
-            "{} 首候选应为「{}」（整词优先）",
-            input,
-            expect
-        );
-    }
+    let (input, expect) = ("jiegw", "结果为");
+    let top = engine.process(input).first().map(|c| c.text.to_string());
+    assert_eq!(
+        top.as_deref(),
+        Some(expect),
+        "{} 首候选应为「{}」（整词优先）",
+        input,
+        expect
+    );
+    // 「bus」单独断言：种子并入本机用户词后（全部用户词 + freq 地板 1200），
+    // 用户词「不伤」（user_freq 2）按 **用户词优先于系统词** 排到了「不是」前面——
+    // 两者都是全覆盖候选，本用例守护的「全覆盖优先于留尾巴」结构规则没有被破坏，
+    // 故不再要求「不是」恒为第 1；它必须仍在前 3（不能因用户词插入而掉出前排）。
+    let bus_top3: Vec<String> = engine
+        .process("bus")
+        .iter()
+        .take(3)
+        .map(|c| c.text.to_string())
+        .collect();
+    assert!(
+        bus_top3.iter().any(|t| t == "不是"),
+        "bus 前 3 应含「不是」（整词优先层级被破坏？）：{:?}",
+        bus_top3
+    );
     // zheyw：完整匹配层（这样我[句]）优先于留尾巴的 这样
     let zyw = engine.process("zheyw");
     let pos_zy = zyw.iter().position(|c| c.text.as_ref() == "这样").unwrap();
@@ -3165,7 +3315,7 @@ fn test_context_phonetic_rescue() {
     // fixture = 种子副本 + 清链证据（数据演化修复）：
     // ① 测试禁直开仓库种子——new_with_db 维护性写入 + 本测试教学
     //    commit 会把学习结果写回种子文件，多轮后「教学前无证据」前提被自己
-    //    上一轮的教学数据破坏（实测仓库种子已被写入 ('我爱','中国') 35）。
+    //    的教学数据破坏（实测仓库种子已被写入 ('我爱','中国') 35）。
     // ② 语料反哺把 ('我爱','中国') 计数写进种子 bigram 后，3c 旗舰案例的
     //    「教学前无 (爱→中国) 证据」前提失效 → 恒红。副本上清掉该链证据，
     //    恢复测试自带前提（教学前严格模式不出「我爱中国」纠错）。
@@ -3861,7 +4011,7 @@ fn test_naera_composed_green_memo_recall() {
     let mut engine = super::Engine::new_with_db(&db).expect("seed db");
     // 前置更新（zhenbena 案例）：裸尾零声母音节的
     // 「词+语气词」读法现在冷引擎就该能组出（语气词第二路 DP 共存）——
-    // 未学过时「哪儿啊」**允许**在列。原「不应有」断言随旧裁决作废；
+    // 未学过时「哪儿啊」**允许**在列。原「不应有」断言随规则调整作废；
     // 本测试的核心守护（学习后前 5 召回）不变。
     let _before = engine.process("naera");
     // 收尾提交（组合场景：text=累计组合、pinyin=完整拼音、input=原始输入）

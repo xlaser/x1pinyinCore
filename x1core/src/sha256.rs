@@ -1,4 +1,4 @@
-//! 纯 Rust SHA-256（零第三方依赖）——评测报告的文件溯源哈希。
+//! 纯 Rust SHA-256（零第三方依赖）——评测报告的文件溯源哈希 + 扩展词库合并键。
 //!
 //! 为什么内联而不调系统 `shasum`：Windows 上没有 `shasum` 可执行文件（Git Bash
 //! 里那个是 perl 脚本，`std::process::Command` 无法直接 spawn），两个评测模块
@@ -7,7 +7,10 @@
 //! 上从未真正生效过。FIPS 180-4 实现约百行，不破坏零依赖纪律，用已知答案
 //! 测试守护正确性。
 //!
-//! 只服务于测试/评测链路（cfg(test)），不进发布产物。
+//! 两个使用方：
+//! - `storage::ext_cache::merged_key`（扩展词库）：合并键 = SHA-256 前 32 个
+//!   十六进制字符。这是生产代码，所以本模块进非测试构建。
+//! - 评测报告的文件溯源哈希（`sha256_of_file`）：只服务测试/评测链路，仍在 cfg(test) 下。
 
 /// SHA-256 轮常量（前 64 个素数的立方根小数部分前 32 位）。
 const K: [u32; 64] = [
@@ -157,6 +160,8 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 }
 
 /// 文件 SHA-256（64KB 分块流式）。读取失败返回 None——调用方决定降级行为。
+/// 只有两个评测模块用，不进非测试构建。
+#[cfg(test)]
 pub(crate) fn sha256_of_file(path: &str) -> Option<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;

@@ -47,7 +47,8 @@ fn cache_path(storage: &Storage) -> Option<PathBuf> {
 
 /// 失效键：无（sync_hash 或行数读不到）= 不参与缓存。
 /// rev 缺省 0（本键引入前的旧库；首次编辑自增即失效旧缓存）。
-fn keys(storage: &Storage) -> Option<(String, u64, u32)> {
+/// `ext_cache::expected_key` 也用它算合并键（同三个键 + 打开着的分类签名）。
+pub(crate) fn keys(storage: &Storage) -> Option<(String, u64, u32)> {
     let hash = storage
         .get_seed_meta("x1dict_sync_hash")
         .ok()
@@ -66,7 +67,7 @@ fn keys(storage: &Storage) -> Option<(String, u64, u32)> {
     Some((hash, rev, rows_i as u32))
 }
 
-fn cache_disabled() -> bool {
+pub(crate) fn cache_disabled() -> bool {
     std::env::var("X1_DICT_CACHE")
         .map(|v| v == "0")
         .unwrap_or(false)

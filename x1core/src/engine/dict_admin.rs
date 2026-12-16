@@ -7,6 +7,66 @@ use std::collections::HashMap;
 use crate::freq::FreqModel;
 use crate::storage::X1DictWord;
 
+/// 导入文本的首条非空行是不是标准表头：词语/text/simplified + 拼音/pinyin + 频率/freq
+/// （频率列可有可无）。用户词库导入和扩展词库导入共用。
+pub(super) fn is_standard_import_header(line: &str) -> bool {
+    let columns: Vec<String> = line
+        .split('\t')
+        .map(|column| column.trim().to_lowercase())
+        .collect();
+    if columns.len() < 2 {
+        return false;
+    }
+    let text_matches = matches!(columns[0].as_str(), "词语" | "text" | "simplified");
+    let pinyin_matches = matches!(columns[1].as_str(), "拼音" | "pinyin");
+    let freq_matches = match columns.get(2) {
+        None => true,
+        Some(column) => matches!(column.as_str(), "频率" | "freq"),
+    };
+    text_matches && pinyin_matches && freq_matches
+}
+
+/// 拆一行导入文本 → (词, 读音, 频率原文)。少于两列返回 None。
+pub(super) fn split_import_line(line: &str) -> Option<(&str, &str, Option<&str>)> {
+    let parts: Vec<&str> = line.split('\t').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    Some((parts[0], parts[1], parts.get(2).copied()))
+}
+
+/// 导入用户词库可能失败的方式。
+#[derive(Debug)]
+pub enum ImportUserDictError {
+    Sqlite(rusqlite::Error),
+    /// 导入后会超过用户词库上限：整份拒绝，一条都没写。大词库请导入到扩展词库。
+    LimitExceeded {
+        /// 现有行数。
+        count: usize,
+        /// 这次会新增的行数。
+        new: usize,
+        limit: usize,
+    },
+}
+
+impl From<rusqlite::Error> for ImportUserDictError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
+impl std::fmt::Display for ImportUserDictError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sqlite(e) => write!(f, "数据库错误: {e}"),
+            Self::LimitExceeded { count, new, limit } => write!(
+                f,
+                "用户词库已有 {count} 条，再导入 {new} 条会超过上限 {limit} 条；大词库请导入到「扩展词库」"
+            ),
+        }
+    }
+}
+
 impl crate::engine::Engine {
     /// 延迟写入：将自上次 flush 以来的增量变更同步到 SQLite
     ///
@@ -34,6 +94,8 @@ impl crate::engine::Engine {
             // 早退判据含模型层脏标记（增量落盘）：bigram/trigram 的
             // 变化记在 freq/trigram 自己的 dirty 上——只看 Engine::dirty 会让
             // 「仅模型层变化」（如 forget_bigram）的增量静默不落盘。
+            // 溢出标记也不能漏：首次挪出失败后其它脏状态已清，后续 flush 必须还能
+            // 走到末尾重试，不能在唯一待办就是挪出时提前返回。
             if !self.dirty
                 && self.pending_deletions.is_empty()
                 && self.pending_upserts.is_empty()
@@ -41,6 +103,7 @@ impl crate::engine::Engine {
                 && !self.trigram.is_dirty()
                 && !self.competition.is_dirty()
                 && self.english_delta.is_empty()
+                && !self.user_words_overflow
             {
                 // 没有待落盘的数据，也把脏标记清掉，避免 `is_user_dict_dirty()`
                 // 在仅更新内存频率后一直返回 true。
@@ -214,22 +277,13 @@ impl crate::engine::Engine {
 
             bd.push(("counts", t_bd.elapsed().as_millis()));
             t_bd = std::time::Instant::now();
-            // 持久化绿词采纳率统计：total/second 都跨会话累积，让动态门槛
-            // （采纳率微调）的比率分子分母同源——只持久化 total 会让
-            // second 每次清零、采纳率被系统性低估，恒走「收紧」单向棘轮。
-            let _ = storage.set_user_meta(
-                "green_total_picks",
-                &self.green_accept.total_green_picks.to_string(),
-            );
-            let _ = storage.set_user_meta(
-                "green_second_picks",
-                &self.green_accept.second_green_picks.to_string(),
-            );
-
             // 持久化上下文栈快照：栈尾 CONTEXT_SNAPSHOT_SIZE 个词
             // 跨会话延续，让 bigram/trigram/collocation 上下文加成不在重启后冷启动。
             // SOH(\u{1}) 分隔——真实上屏词不可能含控制字符；空栈写空串覆盖旧快照。
             // 只动 db_meta，不碰任何用户数据表。
+            // 三个键合并成一次 `set_user_metas`（落盘写放大优化）：
+            // 原先各开一个 autocommit 事务，WAL 模式下等于把 db_meta 同一页整页
+            // 重写三遍；现在同一事务 + 值未变跳过（绿词计数多数落盘不变）。
             let tail: Vec<&str> = self
                 .context
                 .iter()
@@ -238,7 +292,14 @@ impl crate::engine::Engine {
                 .rev()
                 .map(|s| s.as_str())
                 .collect();
-            let _ = storage.set_user_meta("context_snapshot", &tail.join("\u{1}"));
+            let green_total = self.green_accept.total_green_picks.to_string();
+            let green_second = self.green_accept.second_green_picks.to_string();
+            let snapshot = tail.join("\u{1}");
+            let _ = storage.set_user_metas(&[
+                ("green_total_picks", green_total.as_str()),
+                ("green_second_picks", green_second.as_str()),
+                ("context_snapshot", snapshot.as_str()),
+            ]);
 
             bd.push(("meta", t_bd.elapsed().as_millis()));
             t_bd = std::time::Instant::now();
@@ -260,6 +321,24 @@ impl crate::engine::Engine {
             self.freq.mark_clean();
             self.trigram.clear_dirty(); // 同 freq：模型层脏标记随落盘清
             self.dirty = false;
+        }
+        // 用户词库满了：挪出最久没用的一批。放在最后——上面的落盘此时
+        // 已经成功，按写入时间选「最旧的」不会选到刚学的词。放在 `if let` 块外面
+        // 是因为挪出要同时借 storage 和 self 的其余字段。
+        if self.user_words_overflow && !self.storage_load_incomplete && self.storage.is_some() {
+            let t = std::time::Instant::now();
+            match self.evict_oldest_user_words() {
+                Ok(n) => {
+                    self.user_words_overflow = false;
+                    if n > 0 {
+                        let mut bd = std::mem::take(&mut self.last_flush_breakdown);
+                        bd.push(("evict", t.elapsed().as_millis()));
+                        self.last_flush_breakdown = bd;
+                        eprintln!("[ext] 用户词库已满，挪出 {n} 个最久没用的词到自动分类");
+                    }
+                }
+                Err(e) => eprintln!("[ext] 挪出用户词失败（标记保留，下次落盘重试）: {e}"),
+            }
         }
         Ok(())
     }
@@ -291,38 +370,89 @@ impl crate::engine::Engine {
         }
     }
 
+    /// 计算导入是否会越过用户词库上限；`entries` 必须已校验并补成完整读音。
+    /// 超限时返回 `Some((现有行数, 本批唯一新增行数))`，未超限返回 `None`。
+    /// 同词多读音各占一行，文件内部重复键只占一行。
+    fn user_dict_import_overflow(
+        &self,
+        entries: &[(String, String, u32)],
+        merge: bool,
+    ) -> Option<(usize, usize)> {
+        let mut seen: std::collections::HashSet<(&str, &str)> = if merge {
+            self.user_words
+                .iter()
+                .flat_map(|(text, pys)| {
+                    pys.iter()
+                        .map(move |pinyin| (text.as_str(), pinyin.as_str()))
+                })
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let count = seen.len();
+        let mut new = 0usize;
+        for (text, pinyin, _) in entries {
+            if seen.insert((text.as_str(), pinyin.as_str())) {
+                new += 1;
+            }
+        }
+        (count + new > Self::USER_WORDS_MAX).then_some((count, new))
+    }
+
     /// 从 TSV 导入用户词库：text\tpinyin\tfreq
+    ///
+    /// 首条非空行可以是标准表头（词语/text/simplified + 拼音/pinyin + 频率/freq），
+    /// 表头只描述列，不计入词条。
     ///
     /// - `merge = true`：与现有词库合并，冲突时累加频率；
     /// - `merge = false`：清空现有用户词库后导入。
+    ///
+    /// 合并后将超过 `USER_WORDS_MAX` 时返回 `LimitExceeded`，整份拒绝，不截断也不清空。
     pub fn import_user_dict_tsv(
         &mut self,
         tsv: &str,
         merge: bool,
-    ) -> Result<usize, rusqlite::Error> {
+    ) -> Result<usize, ImportUserDictError> {
         let mut entries = Vec::new();
+        let mut first_data_row = true;
         for line in tsv.lines() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 2 {
-                continue;
+            if first_data_row {
+                first_data_row = false;
+                if is_standard_import_header(line) {
+                    continue;
+                }
             }
-            let text = parts[0].to_string();
-            let pinyin = parts[1].to_string();
-            let freq = parts
-                .get(2)
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(1);
+            let Some((text, pinyin, freq_raw)) = split_import_line(line) else {
+                continue;
+            };
+            let freq = freq_raw.and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
             // 字数==音节数守卫（重复上屏修复，同 learn）：外部 TSV 的
             // 错位拼音行（如「习惯惯」→"xi guan"）入 Trie 后挂在短音节键下，
             // 输入 "xiguan" 会把 3 字词当整词候选顶出（末字重复上屏根因）。
-            if !super::user_word_pinyin_matches(&text, &pinyin) {
+            if !super::user_word_pinyin_matches(text, pinyin) {
                 continue;
             }
-            entries.push((text, pinyin, freq));
+            // 读音补成完整全拼：从旧版本导出的用户词库会带回坏读音行
+            //（"君子协议 jun zi xie y"）；补不出来的行不入库。
+            let pinyin = self.full_reading(text, pinyin);
+            if !self.has_full_reading(text, &pinyin) {
+                continue;
+            }
+            entries.push((text.to_string(), pinyin, freq));
+        }
+
+        // 上限在写库 / 清空之前判：超过就整份拒绝，不截断——截断的话用户不知道哪些进来了。
+        // 合并模式只算真正新增的 (词, 读音) 行，重复导入同一份备份不占名额。
+        if let Some((count, new)) = self.user_dict_import_overflow(&entries, merge) {
+            return Err(ImportUserDictError::LimitExceeded {
+                count,
+                new,
+                limit: Self::USER_WORDS_MAX,
+            });
         }
 
         if let Some(storage) = &mut self.storage {
@@ -546,16 +676,53 @@ impl crate::engine::Engine {
     pub fn reload_user_state(&mut self) -> Result<(), rusqlite::Error> {
         if let Some(storage) = &mut self.storage {
             self.user_words.clear();
+            // 读音不完整、这次重载补全过的词：登记回写（同 new_with_db 装载）。
+            let mut repaired: Vec<String> = Vec::new();
+            let mut unrepairable = 0usize;
             for (text, pinyin, _freq) in storage.load_user_words()? {
                 // 字数==音节数守卫（同 new_with_db 加载过滤）：错位行
                 // 不进内存/Trie（DB 行保留，跳过不删除）。
                 if !super::user_word_pinyin_matches(&text, &pinyin) {
                     continue;
                 }
+                // 读音不完整的行补成完整全拼（规则见 reading.rs；同启动
+                // 装载）。这里借的是 self.dict / self.shuangpin 两个字段——storage 正被
+                // 可变借用，不能走借整个 self 的 Engine::full_reading。
+                let pinyin = if super::reading::is_full_reading(&self.dict, &text, &pinyin)
+                    || self.shuangpin.is_some()
+                {
+                    pinyin
+                } else {
+                    let fixed = super::reading::complete_reading(&self.dict, &text, &pinyin);
+                    if super::reading::is_full_reading(&self.dict, &text, &fixed) {
+                        repaired.push(text.clone());
+                        eprintln!(
+                            "[engine] 重载 user_words：读音补全 {} {:?} → {:?}",
+                            text, pinyin, fixed
+                        );
+                        fixed
+                    } else {
+                        unrepairable += 1;
+                        continue; // 脏行：与启动装载同款跳过（行保留）
+                    }
+                };
                 let pys = self.user_words.entry(text).or_default();
                 if !pys.iter().any(|p| p == &pinyin) {
                     pys.push(pinyin);
                 }
+            }
+            if !repaired.is_empty() {
+                for text in repaired {
+                    self.pending_upserts.insert(text.clone());
+                    self.pending_reading_prune.insert(text);
+                }
+                self.dirty = true;
+            }
+            if unrepairable > 0 {
+                eprintln!(
+                    "[engine] 重载 user_words：跳过 {} 条读音不完整且补不出完整读音的脏行（行保留在 DB 未删除）",
+                    unrepairable
+                );
             }
             self.freq = FreqModel::new();
             for (text, freq) in storage.load_user_freq()? {
@@ -864,17 +1031,27 @@ impl crate::engine::Engine {
         if !super::user_word_pinyin_matches(text, pinyin) {
             return;
         }
+        // 读音必须是完整全拼（规则见 reading.rs）：带简拼段的
+        // 先补全，补不出来的不写入。
+        let pinyin = self.full_reading(text, pinyin);
+        if !self.has_full_reading(text, &pinyin) {
+            eprintln!(
+                "[user-word] 编辑读音不是完整全拼，未保存：{} <- {:?}",
+                text, pinyin
+            );
+            return;
+        }
         // 显式编辑 = 用新读音**替换**该词全部读音（多读音共存下，管理器编辑语义
         // 是"修正这个词"，不是追加）。
         self.user_words
-            .insert(text.to_string(), vec![pinyin.to_string()]);
+            .insert(text.to_string(), vec![pinyin.clone()]);
         // flush 时按内存 vec 清理旧读音行（否则旧读音行残留成"同词两条"，
         // 见 pending_reading_prune 字段注释）
         self.pending_reading_prune.insert(text.to_string());
         self.freq.set_count(text, freq);
         // 同步内存 Trie：先删除旧拼音对应的条目，再插入新拼音
         self.dict.remove_by_text(text);
-        self.insert_user_word_to_dict(text, pinyin, freq);
+        self.insert_user_word_to_dict(text, &pinyin, freq);
         self.pending_deletions.remove(text);
         self.pending_upserts.insert(text.to_string());
         self.dirty = true;
@@ -1005,7 +1182,65 @@ impl crate::engine::Engine {
 
     /// 导入用户词。
     /// `merge = true` 时合并（频率累加）；`merge = false` 时先清空再导入。
+    /// 超过 `USER_WORDS_MAX` 时整份拒绝、不写任何一条；此历史接口没有返回值，拒绝会大声报日志。
     pub fn import_user_words(&mut self, entries: &[(String, String, u32)], merge: bool) {
+        // 预检 = 按旧版顺序试做：逐条「补全 → 插入内存词典」，后词因此能看到前词的
+        // 成词证据。这里只试做词典，不改 user_words / freq / pending / dirty，也不写数据库。
+        // 试做前保留完整快照：不能用 rebuild_dict 回滚，因为它按选词计数重放用户词，
+        // 会把 insert_user_word_to_dict 按字频推得的基础频率改掉。导入是低频维护操作，
+        // 用一次克隆换取超限回滚后所有词条频率与导入前完全一致。
+        let dict_backup = self.dict.clone();
+        let mut prepared: Vec<(String, String, u32)> = Vec::with_capacity(entries.len());
+        let mut seen: std::collections::HashSet<(String, String)> = if merge {
+            self.user_words
+                .iter()
+                .flat_map(|(text, pys)| {
+                    pys.iter().map(move |pinyin| (text.clone(), pinyin.clone()))
+                })
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let count = seen.len();
+        let mut new = 0usize;
+        let mut trial_counts: std::collections::BTreeMap<String, u32> = if merge {
+            self.freq.counts.clone()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        for (text, pinyin, freq) in entries {
+            if !super::user_word_pinyin_matches(text, pinyin) {
+                continue;
+            }
+            let pinyin = self.full_reading(text, pinyin);
+            if !self.has_full_reading(text, &pinyin) {
+                continue;
+            }
+            let new_count = if let Some(old) = trial_counts.get(text).copied() {
+                old.saturating_add(*freq)
+            } else {
+                *freq
+            };
+            trial_counts.insert(text.clone(), new_count);
+            self.insert_user_word_to_dict(text, &pinyin, new_count);
+            if seen.insert((text.clone(), pinyin.clone())) {
+                new += 1;
+            }
+            prepared.push((text.clone(), pinyin, *freq));
+        }
+
+        if count + new > Self::USER_WORDS_MAX {
+            // 预检 = 试做，超限时直接恢复快照，保留导入前的全部词条、频率和 overlay。
+            // 试做只改词典；其余用户状态从未改动。清一次段缓存，避免保留试做期间的派生状态。
+            self.dict = dict_backup;
+            self.seg_cache_clear();
+            eprintln!(
+                "[user-word] 导入被拒绝：用户词库已有 {count} 条，再导入 {new} 条会超过上限 {} 条；整份未写入",
+                Self::USER_WORDS_MAX
+            );
+            return;
+        }
+
         if !merge {
             for text in self.user_words.keys() {
                 self.pending_upserts.remove(text);
@@ -1014,27 +1249,22 @@ impl crate::engine::Engine {
             self.user_words.clear();
             self.freq = FreqModel::new();
         }
-        for (text, pinyin, freq) in entries {
-            // 字数==音节数守卫（重复上屏修复，同 learn）：错位拼音行
-            // 不入 user_words/Trie（详情见 user_word_pinyin_matches 注释）。
-            if !super::user_word_pinyin_matches(text, pinyin) {
-                continue;
-            }
-            let new_count = if let Some(old) = self.freq.counts.get(text).copied() {
-                old.saturating_add(*freq)
+        for (text, pinyin, freq) in prepared {
+            let new_count = if let Some(old) = self.freq.counts.get(&text).copied() {
+                old.saturating_add(freq)
             } else {
-                *freq
+                freq
             };
             {
-                let pys = self.user_words.entry(text.to_string()).or_default();
-                if !pys.iter().any(|p| p == pinyin) {
-                    pys.push(pinyin.to_string());
+                let pys = self.user_words.entry(text.clone()).or_default();
+                if !pys.iter().any(|p| p == &pinyin) {
+                    pys.push(pinyin.clone());
                 }
             }
-            self.freq.set_count(text, new_count);
-            self.insert_user_word_to_dict(text, pinyin, new_count);
-            self.pending_deletions.remove(text);
-            self.pending_upserts.insert(text.clone());
+            self.freq.set_count(&text, new_count);
+            // 词典已在预检中按相同顺序逐条插入，这里只提交用户词状态与待落盘增量。
+            self.pending_deletions.remove(&text);
+            self.pending_upserts.insert(text);
         }
         self.dirty = true;
     }

@@ -1590,6 +1590,18 @@ impl Dict {
         //   紫单字压在精确字后翻页刷屏）；
         // - 精确列表为空（简拼/单声母，如 j、zh、zgrm 的段）→ 前缀匹配是简拼
         //   本质，不染紫，保持前 20 条上限（原行为，避免 liao/liang 占满名额）。
+        // 单字母辅音输入（如 m）：没有「完整音节」语义——按首字母前缀态把精确桶
+        // 与全部前缀字合并按词频排前 20，不染紫、不压缩（输入
+        // m 只出 6 个候选且生僻字在前；a/e/o 仍走下方完整单音节精确优先）。
+        if crate::pinyin::is_lone_consonant_prefix(normalized_prefix) {
+            let mut all = exact;
+            all.extend(prefix_matches);
+            all.sort_by_key(|x| std::cmp::Reverse(x.base_freq));
+            all.dedup_by(|a, b| a.text == b.text);
+            all.truncate(20);
+            return all;
+        }
+
         if !exact.is_empty() {
             prefix_matches.truncate(3);
             for c in prefix_matches.iter_mut() {

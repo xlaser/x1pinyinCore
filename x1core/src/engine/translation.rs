@@ -266,6 +266,18 @@ mod tests {
     }
 
     #[test]
+    fn chinese_tier_a_gap_anchors() {
+        let e = en_engine();
+        // 覆盖扩充锚点：
+        assert_eq!(e.translate_candidate("一年", 3).entries[0].word, "one year");
+        assert_eq!(e.translate_candidate("学术", 3).entries[0].word, "academic");
+        assert_eq!(e.translate_candidate("接下来", 3).entries[0].word, "next");
+        // 单字虚词口径不变（数据层不收）
+        assert!(e.translate_candidate("的", 3).entries.is_empty());
+        assert!(e.translate_candidate("了", 3).entries.is_empty());
+    }
+
+    #[test]
     fn no_translation_cases() {
         let e = en_engine();
         // 语气助词不翻（数据层不收；单字实词已可翻——你/水 等见专项测试）

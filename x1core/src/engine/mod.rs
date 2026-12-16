@@ -68,14 +68,20 @@ use crate::storage::{Storage, X1DictWord};
 mod ambiguity; // 同音歧义槽检测 + 同拼音备选
 mod backward; // 双向词格重打分：N-best 右文证据
 mod correction;
-mod dict_admin;
+pub(crate) mod dict_admin;
+pub use dict_admin::ImportUserDictError;
 mod english; // 智能单词识别英文词表查询（dict.db english_words 独立表入库化）
+mod ext_dict;
 mod learning;
 mod pins;
 mod query;
+mod reading; // 完整读音：用户词库里存的读音必须是完整全拼
 mod scoring;
 mod sentence;
-mod translation;
+mod translation; // 扩展词库：合并基底的装载状态、分类与词条、导入导出、用户词库上限
+pub use ext_dict::{
+    ExtDictState, ExtImportPreview, ExtImportReport, ExtImportStage, MigrateError, MigrateReport,
+};
 // 测试块按主题拆分为独立 mod（原 tests.rs 拆出）。
 // 每个 mod 文件用 `use super::*` 访问 engine 的 pub 项，与原 tests.rs 行为一致。
 #[cfg(test)]
@@ -83,25 +89,47 @@ mod tests_ambiguity; // 同音歧义备选可见性 + 学习闭环
 #[cfg(test)]
 mod tests_backward; // 双向词格重打分
 #[cfg(test)]
+mod tests_clsel; // 量词→名词选择表 DP 先验
+#[cfg(test)]
 mod tests_competition_decay; // 「退化」通道（竞争频率）引擎级守护
 #[cfg(test)]
 mod tests_context; // bigram/trigram 上下文 / 输入映射 / 排序加权（原 tests_learning 拆出）
 #[cfg(test)]
 mod tests_correction; // 智能纠错 / 多音字 / 模糊音 / 整句切分 / 学习基础（原 tests_learning 拆出）
 #[cfg(test)]
+mod tests_de_ctx; // 的/地/得 槽词级模型
+#[cfg(test)]
 mod tests_dict; // 词库 CRUD / TSV 导入导出 / 持久化（原 tests_learning 拆出）
 #[cfg(test)]
 mod tests_english; // 智能单词识别（英文单词候选 + 英文模式补全）
 #[cfg(test)]
+mod tests_ext_dict; // 扩展词库（分离布局 + 合并基底）
+#[cfg(test)]
+mod tests_flush_io; // 学习落盘写放大上限：每次落盘的预写日志增量
+#[cfg(test)]
+mod tests_full_reading; // 固化的读音必须是完整全拼
+#[cfg(test)]
+mod tests_gap_diag; // 生成缺口逐例根因诊断（测量测试，不 assert 阈值）
+#[cfg(test)]
 mod tests_grammar_micro; // x1grammar.bin 微型词性搭配模型接入 A/B
 #[cfg(test)]
 mod tests_green; // 绿词 / 多音字次音
+#[cfg(test)]
+mod tests_green_memo; // 绿词记忆：同一输入学过几条时怎么排
 #[cfg(test)]
 mod tests_green_quality;
 #[cfg(test)]
 mod tests_guess; // 紫词
 #[cfg(test)]
 mod tests_longrange; // 长程关联距离/干扰/边界实测
+#[cfg(test)]
+mod tests_oral_vo; // 口语动词-宾语搭配 DP 先验
+#[cfg(test)]
+mod tests_pattern; // 可泛化组词规则表
+#[cfg(test)]
+mod tests_pattern_eval; // 框架类评测
+#[cfg(test)]
+mod tests_phonetic_rescue_ranking; // 发音营救候选的排位：不排在硬拼绿词后面
 #[cfg(test)]
 mod tests_phrases; // 自定义短语：触发码→短语，首位注入/一码多条/学习隔离
 #[cfg(test)]
@@ -110,6 +138,8 @@ mod tests_pins;
 /// 源码级扫描 engine/*.rs（不含 tests_*.rs）断言无平台分支/平台路径。
 #[cfg(test)]
 mod tests_platform_purity;
+#[cfg(test)]
+mod tests_pos_supplement; // 数据守护：补词性提案件与种子逐条一致
 #[cfg(test)]
 pub(crate) mod tests_query; // 基础查询 / DB / 性能探针（pub(crate)：seed_copy 副本 helper 供 crate 根的 verify_sentence_learning 等跨树复用，种子防写脏）
 #[cfg(test)]
@@ -120,6 +150,8 @@ mod tests_seg_cache; // 绿词 DP 段缓存守护
 mod tests_seg_chain;
 #[cfg(test)]
 mod tests_sentence; // 整句解码 / 切分 / 学习基础
+#[cfg(test)]
+mod tests_sfp; // 句末语气词槽加分
 #[cfg(test)]
 mod tests_shuangpin; // 双拼
 #[cfg(test)]
@@ -367,6 +399,16 @@ struct LearningStats {
     bigram_reverts: u64,
 }
 
+/// 基底来源（`Engine::load_base` 的返回）：扩展合并缓存、系统缓存、SQL 构建或内置词库。
+/// 调用方据此决定是否回写系统词库编译缓存，以及扩展词库是否生效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaseSource {
+    ExtMerged,
+    SystemCache,
+    SystemBuilt,
+    Builtin,
+}
+
 pub struct Engine {
     /// 当前完整查询词库 = 系统词 + 用户词（逐键查询用，热路径）
     pub(crate) dict: Dict,
@@ -386,6 +428,22 @@ pub struct Engine {
     /// `X1_GRAMMAR_MICRO=0` 逃生口。模型缺失时自动回退 legacy）。
     /// Cell 内部可变性与 score_cache 同纪律：engine 单线程。
     pub(crate) grammar_micro_enabled: std::cell::Cell<bool>,
+    /// 口语动词-宾语 DP 先验开关：构造期读 `X1_ORAL_VO` 一次（三臂门禁全正 → 默认开，
+    /// `=0` 逃生口）。lm_prior_score P2 双 miss 回退消费；Cell 内部可变性同纪律：engine 单线程。
+    pub(crate) oral_vo_enabled: std::cell::Cell<bool>,
+    /// 可泛化组词规则开关：构造期读 `X1_PATTERN` 一次（默认关，`=0` 逃生口）。
+    /// 切分打分命中框架时消费；Cell 内部可变性同纪律：engine 单线程。
+    pub(crate) pattern_enabled: std::cell::Cell<bool>,
+    /// 量词→名词选择表 DP 先验开关：构造期读 `X1_CLSEL` 一次
+    /// （冷启动门禁全正 → 默认开，`=0` 逃生口）。lm_prior_score P2 双 miss
+    /// 回退消费；数量词 prev（一件/两件/这件）归一到量词键查 x1colloc。
+    /// Cell 内部可变性同纪律：engine 单线程。
+    pub(crate) clsel_enabled: std::cell::Cell<bool>,
+    /// 句末语气词槽加分开关：构造期读 `X1_SFP` 一次
+    /// （`=0` 逃生口）。由 sentence.rs 在整句 DP 末位段边全部入图后统一施加
+    /// （加性项，不进 P2 回退）；锚词主导粗类查 x1colloc 的 `sfp:` 命名空间行。
+    /// Cell 内部可变性同纪律：engine 单线程。
+    pub(crate) sfp_enabled: std::cell::Cell<bool>,
     /// 竞争频率存储（「退化」通道）：同音/组词/整句竞争的
     /// 选择分布。写 = commit 事件（learning.rs）；读 = 排序（scoring.rs）。
     /// 无时间参数——无事件即冻结。
@@ -429,6 +487,19 @@ pub struct Engine {
     /// 学习型排序器权重（运行时注入，离线训练后调 set_ranker_weights）。
     /// None = 未注入，回退手调公式（编译期 ranker_weights() 不自动启用）。
     pub(crate) ranker_weights: Option<[f64; 6]>,
+    /// 当前基底若是扩展词库合并基底（系统词库 + 打开着的分类），这里是它的键；
+    /// 基底是纯系统词库时为 None。
+    pub(crate) ext_loaded_key: Option<String>,
+    /// 最近一次算出的「现在应该是哪个键」：启动时装载时算一次，分类有增删、开关之后
+    /// 由 `mark_ext_dirty` 重算。与 `ext_loaded_key` 相等 = 基底是最新的；不相等 =
+    /// 需要后台重算并切换。
+    pub(crate) ext_want_key: Option<String>,
+    /// 用户词库已到 `USER_WORDS_MAX` 又学到了新词：下一次 flush 时挪出一批。
+    /// 学习入口只置标记、不打断学习；flush 成功挪出后清标记，失败则保留下次重试。
+    pub(crate) user_words_overflow: bool,
+    /// 测试用：让一键转存的条数核对失败，验证「核对不过不清空」。
+    #[cfg(test)]
+    pub(crate) ext_inject_verify_fail_for_test: bool,
     /// SQLite 持久化层（可选）
     pub(crate) storage: Option<Storage>,
     /// 内存状态是否脏（需要 flush）
@@ -559,6 +630,13 @@ pub struct Engine {
     /// 最近一次 process 收集的整句路径（collect 关时为上次残留——调用方
     /// take 后按需丢弃；process_inner 在收集开启时先清，防陈旧混入）。
     pub(crate) last_sentence_paths: std::cell::RefCell<Vec<SentencePath>>,
+    /// 词格诊断探针（仅测试构建，`tests_gap_diag` 消费）：decode_sentence_paths
+    /// 每段 (音节位置 i, 段长 k) 的候选快照 (text, is_primary, 是否进入 picks)。
+    /// 开关常关；生产构建无此字段、零开销。
+    #[cfg(test)]
+    pub(crate) diag_lattice: std::cell::RefCell<Vec<(usize, usize, Vec<(String, bool, bool)>)>>,
+    #[cfg(test)]
+    pub(crate) diag_lattice_on: std::cell::Cell<bool>,
     /// 尾部半截延长词提示（统一规则②a，微软式）：bare 零声母尾
     /// 且有延长词证据时，process_inner 存入最佳延长词（紫，如 jisua→计算），
     /// process() 排序定稿后取出注入（freq ≥ 首选则置顶）。仅外层调用
@@ -689,6 +767,31 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// 用户词库上限：`user_words` 的行数（同词多读音各算一行，与管理器显示的条数一致）。
+    /// 只管用户自己造的词；选词计数不设上限。实测一万条时启动只多 0.02 秒、内存多 16MB。
+    pub const USER_WORDS_MAX: usize = 10_000;
+    /// 用户词库满了之后，一次挪出多少个最久没用的词到自动分类。一次挪一批而不是一次
+    /// 挪一个：每挪一次都要重算合并基底。
+    pub const USER_WORDS_EVICT_BATCH: usize = 2_000;
+
+    /// 组词规则默认开关：标定后默认开。
+    /// 种子只启用「一…就」一条（其余 11 条实测对真实输入零收益，保留数据停用）；
+    /// 6653 句逐句零变化、G1 不变。`X1_PATTERN=0` 逃生口。
+    fn pattern_default_enabled() -> bool {
+        !std::env::var("X1_PATTERN")
+            .map(|v| v == "0")
+            .unwrap_or(false)
+    }
+
+    /// 组词规则开关（测试与标定用）。
+    pub fn set_pattern_enabled(&self, on: bool) {
+        self.pattern_enabled.set(on);
+    }
+
+    pub fn pattern_enabled(&self) -> bool {
+        self.pattern_enabled.get()
+    }
+
     /// 创建引擎并加载内置词库（向后兼容入口）
     ///
     /// 不使用 SQLite，用户频率仅存内存。
@@ -707,6 +810,10 @@ impl Engine {
             grammar: crate::grammar::GrammarModel::default(),
             grammar_micro: crate::grammar_micro::GrammarMicro::empty(),
             grammar_micro_enabled: std::cell::Cell::new(Self::grammar_micro_default_enabled()),
+            oral_vo_enabled: std::cell::Cell::new(crate::lm::oral_vo_default_enabled()),
+            pattern_enabled: std::cell::Cell::new(Self::pattern_default_enabled()),
+            clsel_enabled: std::cell::Cell::new(crate::lm::clsel_default_enabled()),
+            sfp_enabled: std::cell::Cell::new(crate::lm::sfp_default_enabled()),
             competition: crate::competition::CompetitionStore::new(),
             competition_priors: std::cell::RefCell::new(HashMap::new()),
             user_words: HashMap::new(),
@@ -718,6 +825,11 @@ impl Engine {
             input_mappings_by_text: HashMap::new(),
             ranker_weights: None,
             storage: None,
+            ext_loaded_key: None,
+            ext_want_key: None,
+            user_words_overflow: false,
+            #[cfg(test)]
+            ext_inject_verify_fail_for_test: false,
             dirty: false,
             last_flush_breakdown: Vec::new(),
             storage_load_incomplete: false,
@@ -739,6 +851,10 @@ impl Engine {
             collected_candidates: None,
             collect_sentence_paths: std::cell::Cell::new(false),
             last_sentence_paths: std::cell::RefCell::new(Vec::new()),
+            #[cfg(test)]
+            diag_lattice: std::cell::RefCell::new(Vec::new()),
+            #[cfg(test)]
+            diag_lattice_on: std::cell::Cell::new(false),
             tail_extension_hint: std::cell::RefCell::new(None),
             display_reading_override: std::cell::RefCell::new(None),
             green_memo: HashMap::new(),
@@ -788,50 +904,111 @@ impl Engine {
     /// 双库分离模式加载。
     ///
     /// `dict_path` = 系统词库 DB（可被种子母版整体覆盖），`user_path` = 用户库 DB
-    /// （承载全部自学习数据，更新永不触碰）。加载逻辑与单库完全一致——分离只改变
-    /// 「哪张表在哪个文件」，不改变任何查询/排序/学习语义。
+    /// （承载全部自学习数据，更新永不触碰）。查询/排序/学习语义与单库一致——分离只改变
+    /// 「哪张表在哪个文件」。分离布局还会装载扩展词库合并基底（单库不装载）。
     pub fn open_split(dict_path: &str, user_path: &str) -> Result<Self, rusqlite::Error> {
-        let storage = Storage::open_split(dict_path, user_path)?;
-        Self::from_storage(storage)
+        Self::open_split_with(dict_path, user_path, true)
     }
 
-    /// 从已打开的 Storage 加载引擎（两种模式共用）。
-    fn from_storage(mut storage: Storage) -> Result<Self, rusqlite::Error> {
+    /// 同 `open_split`，但**不装载扩展词库合并基底**。给设置程序里那个
+    /// 只用来查库、改用户词的引擎用：它不需要合并基底，也就不会成为合并文件的第二个
+    /// 持有者（Windows 上文件被映射期间不能替换）。
+    pub fn open_split_system_only(
+        dict_path: &str,
+        user_path: &str,
+    ) -> Result<Self, rusqlite::Error> {
+        Self::open_split_with(dict_path, user_path, false)
+    }
+
+    fn open_split_with(
+        dict_path: &str,
+        user_path: &str,
+        load_ext_base: bool,
+    ) -> Result<Self, rusqlite::Error> {
+        let storage = Storage::open_split(dict_path, user_path)?;
+        Self::from_storage_with(storage, load_ext_base)
+    }
+
+    /// 没有系统词库时的回退：内置小词库。
+    fn builtin_dict() -> Dict {
         let mut dict = Dict::new();
-        let mut freq = FreqModel::new();
-        // ── 词典基底：编译缓存优先 ──
-        // 缓存键 = (魔数, x1dict_sync_hash, x1dict_rev, 行数)；命中则 mmap/字节
-        // 装载（跳过 SQL 全表扫描 + 节点 Trie 构建 + 转储），失配/损坏/无键一律
-        // 回退构建路径并回写（自愈）。缓存只含**系统词**——用户词在下方
-        // finish 之后走 overlay（缓存键按系统词库哈希成立的前提）。
-        let use_builtin = storage.x1dict_is_empty()?;
-        let mut cached_ok = false;
-        if !use_builtin {
-            if let Some((arena, wi, sc)) = crate::storage::dict_cache::load(&storage) {
-                if let Some(d) = Dict::from_cached(arena, wi, &sc) {
-                    dict = d;
-                    cached_ok = true;
+        dict.load_from_text(crate::dict_data::BUILTIN_DICT);
+        dict.shrink_to_fit();
+        dict.finish_load();
+        dict
+    }
+
+    /// 选基底：启动与重建共用。
+    ///
+    /// `ext_key = Some` 只尝试扩展合并缓存，未命中落回系统路径，绝不在启动路径
+    /// 构建含扩展词的基底；`None` 走引入扩展词库前的路径。
+    /// 系统缓存只含系统词；回写时机由调用方按来源决定（Windows 须先 drop 旧映射）。
+    fn load_base(storage: &Storage, ext_key: Option<&str>) -> rusqlite::Result<(Dict, BaseSource)> {
+        if let Some(key) = ext_key {
+            if let Some(dir) = storage.dict_path().and_then(|p| p.parent()) {
+                if let Some((arena, wi, sc)) = crate::storage::ext_cache::load_merged(dir, key) {
+                    if let Some(d) = Dict::from_cached(arena, wi, &sc) {
+                        return Ok((d, BaseSource::ExtMerged));
+                    }
                 }
             }
         }
-        if !cached_ok {
-            if use_builtin {
-                dict.load_from_text(crate::dict_data::BUILTIN_DICT);
-            } else {
-                // 流式加载（逐行 insert 进 Trie），替代全量物化
-                // Vec（187k 词启动峰值内存 -60-80MB，见 Storage::for_each_trie_word）。
-                storage.for_each_trie_word(|pinyin, text, entry_freq, is_primary| {
-                    dict.insert(pinyin, text, entry_freq, is_primary);
-                    Ok(())
-                })?;
+        if storage.x1dict_is_empty()? {
+            return Ok((Self::builtin_dict(), BaseSource::Builtin));
+        }
+        if let Some((arena, wi, sc)) = crate::storage::dict_cache::load(storage) {
+            if let Some(d) = Dict::from_cached(arena, wi, &sc) {
+                return Ok((d, BaseSource::SystemCache));
             }
-            dict.shrink_to_fit(); // 构建期容量超配释放（同旧路径，省 ~40MB）
-            dict.finish_load();
-            if !use_builtin {
-                crate::storage::dict_cache::save(&storage, &dict); // 尽力回写（失败静默）
+        }
+        // 流式加载：逐行 insert 进 Trie，不物化全量 Vec。
+        let mut dict = Dict::new();
+        storage.for_each_trie_word(|pinyin, text, freq, is_primary| {
+            dict.insert(pinyin, text, freq, is_primary);
+            Ok(())
+        })?;
+        dict.shrink_to_fit();
+        dict.finish_load();
+        Ok((dict, BaseSource::SystemBuilt))
+    }
+
+    /// 从已打开的 Storage 加载引擎（两种模式共用）。
+    fn from_storage(storage: Storage) -> Result<Self, rusqlite::Error> {
+        Self::from_storage_with(storage, true)
+    }
+
+    /// `load_ext_base = false`：不装载扩展词库合并基底（见 `open_split_system_only`）。
+    fn from_storage_with(
+        mut storage: Storage,
+        load_ext_base: bool,
+    ) -> Result<Self, rusqlite::Error> {
+        // 期望的合并键：None = 没有打开着的分类（或没有扩展词库），走原路径。
+        let ext_want_key = if load_ext_base {
+            crate::storage::ext_cache::expected_key(&storage)
+        } else {
+            None
+        };
+        // ── 词典基底：合并文件优先，其次系统词库编译缓存 ──
+        let (mut dict, base_source) = Self::load_base(&storage, ext_want_key.as_deref())?;
+        if base_source == BaseSource::SystemBuilt {
+            crate::storage::dict_cache::save(&storage, &dict); // 尽力回写（失败静默）
+        }
+        // 装载成功时，装进去的就是期望的那个键；没装载到合并基底就是 None。
+        let ext_loaded_key = if base_source == BaseSource::ExtMerged {
+            ext_want_key.clone()
+        } else {
+            None
+        };
+        if ext_loaded_key != ext_want_key {
+            if let Some(k) = &ext_want_key {
+                eprintln!(
+                    "[ext] 扩展词库合并文件未就位（键 {}…），扩展词暂不生效，待后台重算",
+                    &k[..8]
+                );
             }
         }
 
+        let mut freq = FreqModel::new();
         let _ = storage.cleanup_single_char_user_words();
         let _ = storage.backfill_user_pinyin_from_x1dict();
         // 空态覆写闸的信号量：任一表读失败 → 置位，
@@ -849,10 +1026,15 @@ impl Engine {
         // **本段在 finish_load 之后**：用户词统一走 arena 模式
         // 的运行时插入出口（`insert_runtime`：基底命中→覆盖表 / 未命中→overlay 节点
         // Trie）——与运行时学习/`reload_user_state` 同一语义路径（那条路径生产已长期
-        // 演练）；基底（arena）= 纯系统词，缓存才可按系统词库键控。
+        // 演练）；基底（arena）= 纯系统词或扩展合并基底，用户词始终不进入基底缓存
+        //（缓存按系统词库键 + 打开着的分类签名键控）。
+        // 读音不完整、装载时补全过的词（text, 原读音, 补全读音）：Engine 构造后登记回写
+        //（下一次常规 flush 把坏读音行换成补全后的，见下方 repaired_readings 处理）。
+        let mut repaired_readings: Vec<(String, String, String)> = Vec::new();
         match storage.load_user_words() {
             Ok(rows) => {
                 let mut mismatch_skipped = 0usize;
+                let mut unrepairable = 0usize;
                 for (text, pinyin, user_freq) in rows {
                     if text.chars().count() <= 1 {
                         continue;
@@ -867,6 +1049,26 @@ impl Engine {
                         mismatch_skipped += 1;
                         continue;
                     }
+                    // 读音不完整的行（规则见 reading.rs）：字数对
+                    // 得上、但有简拼段（「君子协议」→"jun zi xie y"，旧版 Shift+数字固化
+                    // 把按键串当读音存了）。装载前补成完整全拼——只对不完整的行做，每行
+                    // 一次音节查表，补全本身是词库查找，不碰 DB（启动零 DB
+                    // 操作；行仍在，改写延后到下一次常规 flush）。补不出来的（读音与
+                    // 文本对不上的脏行，如旧 bug 留下的「关于|yin q」）跳过装载——它挂在
+                    // 按键串的词树节点上只会让错串直出这个词（部署合并对这类行是清除，
+                    // 两边口径一致；行保留在 DB 未删除）。
+                    let pinyin = if reading::is_full_reading(&dict, &text, &pinyin) {
+                        pinyin
+                    } else {
+                        let fixed = reading::complete_reading(&dict, &text, &pinyin);
+                        if reading::is_full_reading(&dict, &text, &fixed) {
+                            repaired_readings.push((text.clone(), pinyin, fixed.clone()));
+                            fixed
+                        } else {
+                            unrepairable += 1;
+                            continue;
+                        }
+                    };
                     let pys = user_words.entry(text.clone()).or_default();
                     if !pys.iter().any(|p| p == &pinyin) {
                         pys.push(pinyin.clone());
@@ -889,6 +1091,18 @@ impl Engine {
                     eprintln!(
                         "[engine] 加载 user_words：跳过 {} 条字数≠音节数的错位行（历史脏数据，重复上屏根因；行保留在 DB 未删除）",
                         mismatch_skipped
+                    );
+                }
+                for (text, old, new) in &repaired_readings {
+                    eprintln!(
+                        "[engine] 加载 user_words：读音补全 {} {:?} → {:?}",
+                        text, old, new
+                    );
+                }
+                if unrepairable > 0 {
+                    eprintln!(
+                        "[engine] 加载 user_words：跳过 {} 条读音不完整且补不出完整读音的脏行（行保留在 DB 未删除）",
+                        unrepairable
                     );
                 }
             }
@@ -1035,6 +1249,13 @@ impl Engine {
                 .or_default()
                 .push((text.clone(), user_freq, None));
         }
+        // 条目顺序定死：input_mappings 是 HashMap，同一输入下学过几条的
+        // push 顺序每次启动都不同；消费端（绿词提升 / 召回）按 user_freq、recent_score
+        // 排序，重启后 recent 多为 0，两条记忆同频时谁在前就取决于这里的顺序。
+        // 按 user_freq 降序、文本升序固定。
+        for entries in green_memo.values_mut() {
+            entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
         // 恢复上限（真实 bug 修复）：input_mappings 无上限增长（用户长期
         // 使用 + 固化只清 user_words/user_blacklist 不清 input_mappings），恢复的
         // green_memo 可能远超 GREEN_MEMO_MAX_ENTRIES（200）→ 首次 commit 写入即
@@ -1046,7 +1267,14 @@ impl Engine {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.iter().map(|(_, f, _)| *f).max().unwrap_or(0)))
                 .collect();
-            keys.sort_by_key(|x| std::cmp::Reverse(x.1));
+            // 平局键 = 输入串：只按 user_freq 排时，同频并列的输入保持
+            // HashMap 的随机迭代顺序再截断，每次启动留下哪 100 个是随机的（实测
+            // 用户库 768 个输入：≥4000 的 27 个稳进，3000 档 107 个争 73 个名额，
+            // 同一输入约三成启动落到线外）。线外的输入查询时走 input_mappings 兜底
+            // 召回，与绿词提升是两条行为不同的路径，于是同一输入的首选每次重启
+            // 都可能变。updated_at 没进内存，这里用输入串定序：并列里留谁是任意的，
+            // 但每次启动都一样。
+            keys.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             keys.truncate(Self::GREEN_MEMO_MAX_ENTRIES / 2);
             green_memo = keys
                 .into_iter()
@@ -1054,9 +1282,11 @@ impl Engine {
                 .collect();
         }
 
-        // 加载持久化黑名单（user_blacklist 表）：用户删除过的词跨会话/跨部署保留。
-        // 填入 removed_texts，让整句解码降级处理这些词（不排首位，但仍可选以复活）。
-        // 打包合并时也会读这张表，跳过黑名单词，安装脚本清理种子 DB 同名词。
+        // 加载本机库的黑名单（user_blacklist 表）。它是**待洗的暂存**：删词时记下，启动时
+        // 装进 removed_texts，所以洗之前重启也不回来。部署时收进学习层，按它把种子的整词
+        // 与词元关联洗掉，装上洗过的词库之后本机名单被清空——用完即弃，不长期保持，
+        // 也不在机器之间铺回。整句解码用正常词拼出来的组合句在词库里没有可洗的对象，
+        // 洗过之后靠用户再删、再洗。
         let blacklist = match storage.load_blacklist() {
             Ok(v) => v,
             Err(_) => {
@@ -1130,6 +1360,10 @@ impl Engine {
             // 默认开（扩展口语语料 + 正分融合验证通过；逃生口
             // X1_GRAMMAR_MICRO=0，模型缺失自动回退 legacy）。
             grammar_micro_enabled: std::cell::Cell::new(Self::grammar_micro_default_enabled()),
+            oral_vo_enabled: std::cell::Cell::new(crate::lm::oral_vo_default_enabled()),
+            pattern_enabled: std::cell::Cell::new(Self::pattern_default_enabled()),
+            clsel_enabled: std::cell::Cell::new(crate::lm::clsel_default_enabled()),
+            sfp_enabled: std::cell::Cell::new(crate::lm::sfp_default_enabled()),
             competition,
             competition_priors: std::cell::RefCell::new(HashMap::new()),
             user_words,
@@ -1142,6 +1376,11 @@ impl Engine {
             input_mappings_by_text,
             ranker_weights: None,
             storage: Some(storage),
+            ext_loaded_key,
+            ext_want_key,
+            user_words_overflow: false,
+            #[cfg(test)]
+            ext_inject_verify_fail_for_test: false,
             dirty: false,
             last_flush_breakdown: Vec::new(),
             storage_load_incomplete,
@@ -1163,6 +1402,10 @@ impl Engine {
             collected_candidates: None,
             collect_sentence_paths: std::cell::Cell::new(false),
             last_sentence_paths: std::cell::RefCell::new(Vec::new()),
+            #[cfg(test)]
+            diag_lattice: std::cell::RefCell::new(Vec::new()),
+            #[cfg(test)]
+            diag_lattice_on: std::cell::Cell::new(false),
             tail_extension_hint: std::cell::RefCell::new(None),
             display_reading_override: std::cell::RefCell::new(None),
             green_memo,
@@ -1200,6 +1443,17 @@ impl Engine {
         // 启动时衰减会让刚加载的低频词（count=2）立即降权，违背"累计次数应持久化"语义。
         let mut engine = engine;
         engine.init_dyn_cap();
+
+        // 装载时补全过读音的用户词：登记回写。下一次常规 flush 先删掉该词不在内存
+        // 读音表里的行（坏读音行），再写入补全后的（与词库管理器改读音同一条路径）。
+        // 不在启动路径上写 DB。
+        if !repaired_readings.is_empty() {
+            for (text, _, _) in &repaired_readings {
+                engine.pending_upserts.insert(text.clone());
+                engine.pending_reading_prune.insert(text.clone());
+            }
+            engine.dirty = true;
+        }
 
         // 加载绿词采纳率统计（补齐
         // second 恢复）：total/second 同源于 db_meta，保证通道 B 采纳率分子分母口径一致。
@@ -1355,7 +1609,27 @@ impl Engine {
     /// 既保持"用户词覆盖系统词"语义，又不冲掉其他读音
     /// （旧实现 text 键直接覆盖 + 单读音重插，zhujue→主角 会把 zhujiao→主角 冲掉）。
     /// 调用方负责前置守卫（`user_word_pinyin_matches`）与 pending_upserts 标脏。
-    fn record_user_word_pronunciation(&mut self, text: &str, pinyin: &str) {
+    /// 新词在已达上限时仍写入，同时置 `user_words_overflow`，由下一次 flush 挪出旧词。
+    /// 返回是否写入（读音不是完整全拼时拒绝，见函数内注释）。
+    fn record_user_word_pronunciation(&mut self, text: &str, pinyin: &str) -> bool {
+        // 最后一道门（规则见 reading.rs）：用户词库里只存完整
+        // 全拼。调用方（commit 固化 / learn）入口已补全；走到这里还不完整说明补不出来
+        //（键串与文本对不上、字不在词库）——不写，大声报。
+        if !reading::is_full_reading(&self.dict, text, pinyin) {
+            eprintln!(
+                "[user-word] 读音不是完整全拼，不写入用户词库：{} <- {:?}（简拼段按词库补不出完整读音）",
+                text, pinyin
+            );
+            return false;
+        }
+        // 用户词库上限：按（词, 读音）行数计；已经满了又要进新词时
+        // 只记标记，下次落盘挪出一批。学习不能被打断——用户刚造的词不能丢。O(n)
+        // 求和只发生在学习入口且文本不存在时，不在逐键查询热路径。
+        if !self.user_words.contains_key(text)
+            && self.user_words.values().map(Vec::len).sum::<usize>() >= Self::USER_WORDS_MAX
+        {
+            self.user_words_overflow = true;
+        }
         let pys = {
             let v = self.user_words.entry(text.to_string()).or_default();
             if !v.iter().any(|p| p == pinyin) {
@@ -1368,6 +1642,21 @@ impl Engine {
         for p in &pys {
             self.insert_user_word_to_dict(text, p, count);
         }
+        true
+    }
+
+    /// 把提交/学习/导入时带来的读音补成完整全拼（规则与边界见
+    /// `reading.rs`）。读音已完整时原值返回；双拼模式下候选读音已是全拼，不做补全。
+    pub(crate) fn full_reading(&self, text: &str, pinyin: &str) -> String {
+        if self.shuangpin.is_some() {
+            return pinyin.to_string();
+        }
+        reading::complete_reading(&self.dict, text, pinyin)
+    }
+
+    /// 读音是否已是完整全拼（判据见 `reading::is_full_reading`）。
+    pub(crate) fn has_full_reading(&self, text: &str, pinyin: &str) -> bool {
+        reading::is_full_reading(&self.dict, text, pinyin)
     }
 
     /// 从 DB 全量重建完整词库（系统词 + 用户词），清空/导入/版本迁移后使用。
@@ -1383,47 +1672,18 @@ impl Engine {
     /// （finish_load 之后走 `insert_user_word` 的 arena 运行时出口，与旧语义逐条
     /// 对齐——max 合并 / 基底强设）；③ 缓存回写在**替换 self.dict 之后**（Windows：
     /// 删除/替换持有映射的文件必须在旧映射 drop 之后，见 dict_cache 模块头）。
+    /// 选基底抽成 `load_base`。
     fn rebuild_dict(&mut self) {
-        let mut dict = crate::dict::Dict::new();
-        let empty = self
-            .storage
-            .as_ref()
-            .map(|s| s.x1dict_is_empty().unwrap_or(true))
-            .unwrap_or(true);
-        // ① 缓存优先（仅真实词库；内置小词库不缓存）
-        let mut cache_hit = false;
-        if !empty {
-            if let Some(storage) = &self.storage {
-                if let Some((arena, wi, sc)) = crate::storage::dict_cache::load(storage) {
-                    if let Some(d) = crate::dict::Dict::from_cached(arena, wi, &sc) {
-                        dict = d;
-                        cache_hit = true;
-                    }
-                }
-            }
-        }
-        if !cache_hit {
-            if empty {
-                dict.load_from_text(crate::dict_data::BUILTIN_DICT);
-            } else if let Some(storage) = &self.storage {
-                // 流式加载（同 new_with_db，sync 重建 Trie 时
-                // 新旧两份 Trie 共存已是峰值场景，物化 Vec 会雪上加霜）。
-                if storage
-                    .for_each_trie_word(|pinyin, text, freq, is_primary| {
-                        dict.insert(pinyin, text, freq, is_primary);
-                        Ok(())
-                    })
-                    .is_err()
-                {
-                    dict.load_from_text(crate::dict_data::BUILTIN_DICT);
-                }
-            } else {
-                dict.load_from_text(crate::dict_data::BUILTIN_DICT);
-            }
-            // 重建后释放 Vec 超配容量（同 new_with_db，省 ~40MB）
-            dict.shrink_to_fit();
-            dict.finish_load(); // 排序统一词索引
-        }
+        // ① 选基底。空库判定失败仍回退内置；SQL 构建中途失败则丢弃已插入的
+        // 部分系统词，只用内置词库，且 BaseSource::Builtin 不会回写缓存。
+        // 这是有意的安全性差异：旧实现会缓存「部分系统词 + 内置词」的混合基底。
+        let storage = self.storage.as_ref();
+        let ext_key = storage.and_then(crate::storage::ext_cache::expected_key);
+        let (mut dict, base_source) = match storage {
+            Some(s) => Self::load_base(s, ext_key.as_deref())
+                .unwrap_or_else(|_| (Self::builtin_dict(), BaseSource::Builtin)),
+            None => (Self::builtin_dict(), BaseSource::Builtin),
+        };
         // ② 叠加用户词（commit/learn 学的词，让它们立即出现在查询 Trie 里）。
         // 用户词为主语义：同 (text, pinyin) 与系统词冲突时**覆盖**为
         // 用户词 freq（insert 的 max 语义会让系统词 freq 压过导入/学习的用户词）。
@@ -1437,11 +1697,19 @@ impl Engine {
                 dict.insert_user_word(pinyin, text, freq, true);
             }
         }
-        let rebuilt_from_sql = !cache_hit;
+        let rebuilt_from_sql = base_source == BaseSource::SystemBuilt;
+        // 装进合并基底了，记住它的键；落到了系统词库基底就是 None（与期望键比较得出
+        // 是否还需要重算）。
+        self.ext_loaded_key = if base_source == BaseSource::ExtMerged {
+            ext_key.clone()
+        } else {
+            None
+        };
+        self.ext_want_key = ext_key;
         self.dict = dict;
         self.seg_cache_clear();
         // ③ 回写缓存（替换旧 dict 之后——旧映射已 drop；尽力，失败静默）
-        if rebuilt_from_sql && !empty {
+        if rebuilt_from_sql {
             if let Some(storage) = &self.storage {
                 crate::storage::dict_cache::save(storage, &self.dict);
             }
@@ -2203,7 +2471,7 @@ impl Engine {
         // candidates_for_syllables 内部 extend(query_single_chars_fuzzy) 不去重（设计如此，
         // 依赖调用方去重），单音节双拼输入（如 vi→zhi）会因此产生重复单字候选。
         //
-        // **分层键预计算排序**（双拼审计修复）：原实现用裸 candidate_score
+        // **分层键预计算排序**（双拼排序修复）：原实现用裸 candidate_score
         // 排序——缺 tier（词/字分层）、collocation 第 3 层 + 强 bigram 第 3.5 层
         // （记→yi 出忆 退化）、primary_reading_bonus（主音优先失效）、
         // 字数分层。改为复用 candidate_sort_key（与全拼同一函数，test_candidate_sort_key_matches_cmp
@@ -2233,12 +2501,12 @@ impl Engine {
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
         cands = keyed.into_iter().map(|(_, c)| c).collect();
         cands.dedup_by(|a, b| a.text == b.text);
-        // 候选数量保险丝（双拼审计补漏）：与全拼 MAX_FINAL_CANDIDATES
+        // 候选数量保险丝（双拼补漏）：与全拼 MAX_FINAL_CANDIDATES
         // 一致——模糊音全开 + 长输入时候选膨胀，防排序/内存/FFI 传输膨胀。
         // 放在 green_memo lift 之前：lift 的「记忆词优先」保留，截断只砍尾部。
         cands.truncate(Self::MAX_FINAL_CANDIDATES);
 
-        // green_memo 候选优先提升（双拼审计修复）：
+        // green_memo 候选优先提升（双拼修复）：
         // 与全拼路径 process_inner 的 lift 块（mod.rs:1355-1381）等价。
         // decode_sentence 内部对双拼原文 input 的 green_memo 查询恒失效
         // （is_full_segment = seg.concat()==input，"zhongguo" != "vsgo"），
@@ -2524,7 +2792,7 @@ impl Engine {
             // 改为只在 word_candidates_for_syllables 的 if/else 分支内精准补查 complete
             // 精确匹配（如 [xi,an,a] 的 complete=[xi,an]→西安），不合并其他切分候选。
 
-            // 纯首字母简拼整词读法补充（ssef→「似是而非」报障）。
+            // 纯首字母简拼整词读法补充（ssef→「似是而非」案例）。
             //
             // is_jianpin 是**互斥分流**（任何连续两字母构成有效音节即判非简拼）：
             // ssef 因 "se" 是音节被判全拼/混合 → 只试 s|se|f 读法，拼出绿词
@@ -3054,7 +3322,7 @@ impl Engine {
             // ② 备选只能取代不能陪跑：sentence_score 严格赢过当选最优才入列
             //   （nixiangganma 的备选 [ni,xi,ang,gan,ma] 拼出「逆袭昂干嘛」，
             //    分低应整段丢弃，不能塞进候选凑数）。
-            // ③ 触发条件（eval 11 例翻转 + wananle 单例两轮修正定稿）：
+            // ③ 触发条件（eval 11 例翻转 + wananle 单例）：
             //    **当选链含简拼首字母位（音节碎裂的结构签名）或当选解码空
             //    （rescue）才仲裁**。首字母边天生是猜测性证据（n,g→那个 只是
             //    联想），需要无碎裂的全拼读法来裁决；当选已是全完整音节时，
@@ -3072,7 +3340,7 @@ impl Engine {
             //
             // 为什么不用「选举分差」作触发：nizaiganmane 的当选与备选只差 3 分
             // （1107:1104），固定余量必然误触发；而它的当选词跨度 6 > 备选 3，
-            // 说明选举本身选对了。wananle 同理（2 > 1，不触发，保住既有定稿）。
+            // 说明选举本身选对了。wananle 同理（2 > 1，不触发，保住既有行为）。
             // 分差上限（≤1000）只用于省 CPU：差太远的备选本来就该输。
             let winner_spans = self.word_span_count(&valid_syl);
             let more_lexical_alt = alt_full_segs.iter().any(|(seg, seg_score)| {
@@ -3276,7 +3544,7 @@ impl Engine {
                 // 显式分隔才走 apos_single）——「quan li yi fu + a」的 valid_syl
                 // 只有 4 段，而绿词记忆是 5 字（含啊），旧守卫 5≠4 恒 false →
                 // green_memo lift 永不触发，学习再多也无法翻盘（首位恒为 DP 拼的
-                // 「权力衣服啊」）。2026-09-01 修过撇号形态（lai'a 的 apos_single
+                // 「权力衣服啊」）。撇号形态已修过（lai'a 的 apos_single
                 // 入表），本处是裸尾语气词同型残留——计数补上尾语气词音节。
                 // （zhenbena→真笨啊 类「词+语气词」输入同批修复。）
                 let full_char_count = valid_syl.len() + usize::from(tail_is_particle);
@@ -3286,16 +3554,17 @@ impl Engine {
                     .filter(|(t, _, _)| t.chars().count() == full_char_count)
                     .filter(|(t, _, _)| self.freq.counts.get(t).copied().unwrap_or(0) >= 1)
                     .collect();
-                // tiebreaker（实测：anquanwu 绿词「安全无」4 次 vs
-                // 自组「安全屋」4 次，gf 同为 5000 平局——恢复端 gf=1000+count×1000
-                // 只看次数，谁第一随机）。用户语义 = **最近选择的赢**：recent_score
-                // 带时间衰减，最后选择的词分高。仅作平局裁决，不动主排序。
+                // 强弱序统一走 memo_strength_cmp（此前是「最近选择的赢」平局裁决）：
+                // 与上文的关联 > 学过的次数 > 本次运行里最近选过谁 > 文本。
+                // 排序第一 = 最后处理 = 提升到首位（下面 rev 迭代）。
+                let memo_fallback_py = valid_syl.join(" ");
                 sorted.sort_by(|a, b| {
-                    b.1.cmp(&a.1).then_with(|| {
-                        let ra = self.freq.recent_score(&a.0);
-                        let rb = self.freq.recent_score(&b.0);
-                        rb.cmp(&ra)
-                    })
+                    self.memo_strength_cmp(
+                        input,
+                        &memo_fallback_py,
+                        (a.0.as_str(), a.1, a.2.as_deref()),
+                        (b.0.as_str(), b.1, b.2.as_deref()),
+                    )
                 });
                 for (gt, gf, gp) in sorted.into_iter().rev() {
                     // 记忆条目的读音解析（与下方构造候选同一套三级：学习时读音 >
@@ -3465,7 +3734,27 @@ impl Engine {
                     }
                 }
             }
-            for (sent_idx, mut sentence) in sentences.into_iter().enumerate() {
+            // 上一条进了列表的绿词所在位置：后续绿词紧跟它，见下方
+            // `last_green_pos` 分支。被门拦掉、或降到末尾的句子不更新它。
+            let mut last_green_pos: Option<usize> = None;
+            // 已正常进入列表的绿词条数：下面的「第一条绿词」「紧跟前一条」都按它算，
+            // 不按循环序号——被门拦掉、或用户拉黑后降到末尾的句子不算数。
+            let mut placed_count = 0usize;
+            if std::env::var_os("X1_DEBUG_MEMO_LIFT").is_some() {
+                eprintln!(
+                    "[sentence-insert] 进入插入: {:?} | 词候选前 5: {:?}",
+                    sentences
+                        .iter()
+                        .map(|c| (&*c.text, c.base_freq, c.sentence_score))
+                        .collect::<Vec<_>>(),
+                    all_candidates
+                        .iter()
+                        .take(5)
+                        .map(|c| (&*c.text, c.is_correction, c.is_guess))
+                        .collect::<Vec<_>>()
+                );
+            }
+            for mut sentence in sentences {
                 // 末尾不完整音节补全：用首字母匹配字拼到整句末尾。
                 // 语气词读法共存句（拼音已含尾音节）不参与补字——再补会叠字。
                 // 内容判据兜底（quanliyifua 案例）：lift 插入的 green_memo
@@ -3513,7 +3802,7 @@ impl Engine {
                     let green_char_count = sentence.text.chars().count();
                     // ── 同长白词在场时**不展示**绿词（实测）──
                     //
-                    // 报障：`haowuyc` 出「毫无用处（白）+ 好物因此（绿）」，绿词扎眼。
+                    // 案例：`haowuyc` 出「毫无用处（白）+ 好物因此（绿）」，绿词扎眼。
                     // 实测（120 个「4 字整词 + 尾段简拼」构造样本）：有同长白词时
                     // 74 例绿词被压到第 2 位，**74/74 的 top1 白词都是该输入对应的
                     // 真实词**，绿词全是「是一政策」「网络电视」「农家出租」这类拼凑
@@ -3597,7 +3886,7 @@ impl Engine {
                     });
                     // ── 碎片绿词让位「文本前缀延长词」（实测）──
                     //
-                    // 场景（用户截图实测）：luanqiba 时绿词「乱七八」（三个单字
+                    // 场景（实测）：luanqiba 时绿词「乱七八」（三个单字
                     // 拼出的碎片整句）以 is_full_match 抢到 pos 0，而紫词延长
                     // 预测「乱七八糟」只能排 #2；再打一个音节后「乱七八糟」又
                     // 回到 pos 0——用户逐键体验就是「很接近了 → 回退 → 又回来」。
@@ -3614,10 +3903,22 @@ impl Engine {
                             && c.text.starts_with(sentence.text.as_ref())
                     });
                     // 第一个（最优）绿词排首位（完整匹配时），后续绿词排其后
-                    let insert_pos = if let Some(p) = prefix_of_guess {
+                    let insert_pos = if memo_exempt && placed_count == 0 && is_full_match {
+                        // 学过的绿词优先于其它覆盖全部输入的候选，只有上一上屏词与其中
+                        // 某条的关联明显更强时排到它后面（优先，但仍需考虑上下文关联的
+                        // 置信度）。带尾补字的句子不在此列，仍走下方覆盖序。此前同长整词在场时绿词一律
+                        // 不抢首位，学过的只保证「展示」（shejishi 学过「设计室」2 次仍排在
+                        // 没学过的「设计师」后面）；对延长猜测、整词读法也让位。
+                        self.learned_insert_pos(
+                            &all_candidates,
+                            &sentence.text,
+                            &sentence.pinyin,
+                            &best_syllables,
+                        )
+                    } else if let Some(p) = prefix_of_guess {
                         // 延长预测在前、碎片绿词紧跟其后
-                        p + 1 + sent_idx
-                    } else if sent_idx == 0
+                        p + 1 + placed_count
+                    } else if placed_count == 0
                         && is_full_match
                         && !has_same_len_white
                         && !has_same_len_word_reading
@@ -3631,8 +3932,8 @@ impl Engine {
                                 (c.is_correction || c.is_guess)
                                     && c.text.chars().count() == green_char_count
                             })
-                            .map(|p| p + 1 + sent_idx)
-                            .unwrap_or(sent_idx)
+                            .map(|p| p + 1 + placed_count)
+                            .unwrap_or(placed_count)
                     } else if has_partial_tail || fallback_fired {
                         // 覆盖序：带尾句子覆盖了全部输入（valid + 尾首字母
                         // 补字），排位按覆盖长度——插到第一个「覆盖不足」的白词之前；覆盖
@@ -3653,8 +3954,17 @@ impl Engine {
                                     && c.pinyin.split_whitespace().count() < green_char_count
                             })
                             .unwrap_or(all_candidates.len())
+                    } else if let Some(p) = last_green_pos {
+                        // 后续绿词紧跟前一条绿词（同一输入下几条都合理的绿词——
+                        // 学过的几条记忆、第二绿词——并排摆出来让用户选，
+                        // 谁在前由 memo_strength_cmp 按上下文定，中间不隔别的候选）。
+                        // 旧算法按「第一个多字白词之后 + sent_idx」定位，没把「第一条
+                        // 绿词已占首位」算进去：首位是绿词时第二条落在两个短词之后
+                        //（tongyizuofa：统一做法 / 统一 / 同一 / 同一做法）。
+                        p + 1
                     } else {
-                        // 后续绿词排在前一个绿词后面，或第一个多字白词后面（也排除紫词）
+                        // 前一条绿词没进列表（被上面的门拦掉）：排到第一个多字白词后面
+                        //（也排除紫词）
                         all_candidates
                             .iter()
                             .position(|c| {
@@ -3663,11 +3973,13 @@ impl Engine {
                                     && !c.is_guess
                                     && c.text.chars().count() >= 2
                             })
-                            .map(|p| p + 1 + sent_idx)
-                            .unwrap_or(sent_idx)
+                            .map(|p| p + 1)
+                            .unwrap_or(placed_count)
                     };
                     let insert_pos = insert_pos.min(all_candidates.len());
                     all_candidates.insert(insert_pos, sentence);
+                    last_green_pos = Some(insert_pos);
+                    placed_count += 1;
                 }
             }
         }
@@ -3678,7 +3990,7 @@ impl Engine {
         // （1999:1999），词频裁决（方案 3455 > 反感 997，既定规则）
         // 让当选切分走 fang'an，此后候选层整体锁死在 fang 家族：白词没有
         // 「反感」、绿词只出「方案得很」，另一种读法**完全不可达**——用户
-        // 只能拆开成 fan'gan + dehen 分两次输入（真实报障）。
+        // 只能拆开成 fan'gan + dehen 分两次输入（实测案例）。
         //
         // 机制：把「橙词补充」从词级扩展到句子级——备选全完整音节切分
         // （零拆分惩罚，与仲裁同一资格口径）解出的整句以橙词入列，紧跟最后
@@ -3754,23 +4066,40 @@ impl Engine {
                 .filter(|(t, _, _)| t.chars().count() == total_syl)
                 .filter(|(t, _, _)| self.freq.counts.get(t).copied().unwrap_or(0) >= 1)
                 .collect();
-            // 平局裁决同旧 lift：最近选择的赢（recent_score 带时间衰减）
+            // 强弱序同 ≥3 块内 lift（memo_strength_cmp）。
+            let memo_fallback_py = best_syllables.join(" ");
             sorted.sort_by(|a, b| {
-                b.1.cmp(&a.1).then_with(|| {
-                    let ra = self.freq.recent_score(&a.0);
-                    let rb = self.freq.recent_score(&b.0);
-                    rb.cmp(&ra)
-                })
+                self.memo_strength_cmp(
+                    input,
+                    &memo_fallback_py,
+                    (a.0.as_str(), a.1, a.2.as_deref()),
+                    (b.0.as_str(), b.1, b.2.as_deref()),
+                )
             });
-            // 降序迭代 + 插入位锚定（haibucuoa 实测修复）：
+            // 降序迭代 + 插入位锚定：
             // 旧版 `.rev()` 升序头插，配合「同名候选在场即跳过」产生强度序
-            // 倒挂——强条目（啊×4）被 DP 产出的同名候选顶替跳过，弱条目
-            //（爱×2）独自头插霸占 #0，用户 4:2 偏好完全丢失。改为：降序迭代
-            //（强在前），缺席条目插在 insert_at（起始 0，每插一条 +1）；**在场
-            // 条目不移动**（保留 fangqi 语义：在场候选排位由统一排序/上下文
-            // bigram 裁决，教学映射不霸位），但把 insert_at 锚到它身后——
-            // 更弱的缺席条目不得越过在场的强者头插。
-            let mut insert_at = 0usize;
+            // 倒挂——强条目被 DP 产出的同名候选顶替跳过，弱条目独自头插霸占 #0。
+            // 改为：降序迭代（强在前），条目从 anchor 起按强弱序相邻排列。
+            //
+            // 这组条目的起点 anchor：强弱序里第一条在场条目的位置，都不在场则 0。
+            // **在场的记忆条目也按强弱序挪到这组的当前位**——教过的几条都合理，
+            // 谁在前看上下文证据（memo_strength_cmp），没有证据就并排摆出来让用户选。
+            // 在场的**非**记忆候选不动（教学映射不霸位，在场候选排位
+            // 由统一排序 / 上下文裁决）。
+            let anchor: Option<usize> = sorted
+                .iter()
+                .filter(|(gt, _, _)| !self.removed_texts.contains(gt.as_str()))
+                .filter_map(|(gt, _, _)| {
+                    all_candidates
+                        .iter()
+                        .position(|c| c.is_sentence && c.text.as_ref() == gt.as_str())
+                })
+                .next();
+            // 这组的落点是否已定：在场绿词的位置，或（循环内）更强的学过整词身后。
+            // 都没有时，第一条要放置的条目按「学过的优先」定位，见下方缺席条目处。
+            let mut start_fixed = anchor.is_some();
+            let mut cursor = anchor.unwrap_or(0);
+            let mut placed_any = false;
             for (gt, gf, gp) in sorted.into_iter() {
                 if self.removed_texts.contains(gt.as_str()) {
                     continue;
@@ -3792,8 +4121,25 @@ impl Engine {
                     .iter()
                     .position(|c| c.text.as_ref() == gt.as_str())
                 {
-                    // 在场：不移动，只为更弱条目锚定插入位。
-                    insert_at = insert_at.max(pos + 1);
+                    if all_candidates[pos].is_sentence {
+                        // 在场的绿词：挪到这组的当前位。原位在当前位之前时，挪走后
+                        // 后面的条目整体前移一格，「紧跟前一条」的位置随之减一。
+                        let item = all_candidates.remove(pos);
+                        if pos < cursor {
+                            cursor = cursor.saturating_sub(1);
+                        }
+                        let at = cursor.min(all_candidates.len());
+                        all_candidates.insert(at, item);
+                        cursor = at + 1;
+                        placed_any = true;
+                    } else if !placed_any {
+                        // 在场的词库整词（不是组合出来的绿词）：不移动。它和别的词库
+                        // 整词之间谁在前由统一排序裁决（词频、竞争通道、上下文），
+                        // 这条规则不接管——挪了反而会违背用户的学习。
+                        // 这组还没开始放置时，把它身后当起点：更弱的缺席条目不得越过它。
+                        cursor = cursor.max(pos + 1);
+                        start_fixed = true;
+                    }
                     continue;
                 }
                 // 同拼音碎拼清理（bendishishi 案例）：学过「本地实施」后，DP 主路
@@ -3820,6 +4166,15 @@ impl Engine {
                         if c.pinyin.as_ref() != resolved_py.as_str() {
                             return true;
                         }
+                        // 同一输入下学过的另一条记忆不是碎拼：清理对象是
+                        // DP 拼出来的，用户明确选过的文本都留。否则两条同音记忆在
+                        // 兜底召回里互相清掉，只剩一条。
+                        if entries
+                            .iter()
+                            .any(|(t, _, _)| t.as_str() == c.text.as_ref())
+                        {
+                            return true;
+                        }
                         if memo_q >= quality(c.text.as_ref()) {
                             removed.push(c.text.to_string());
                             return false;
@@ -3833,14 +4188,25 @@ impl Engine {
                         );
                     }
                 }
-                // 缺席条目：插到 insert_at（强度序位；0 = 列表最前——
-                // 语义：process_inner 末尾只 truncate 不重排，push 会把召回
-                // 压到第一页外）；插完 +1 让后续更弱条目落其后。质量门降级条目
-                // 保持尾部保可达的旧语义。
+                // 缺席条目：插到这组的当前位（强度序位；0 = 列表最前——
+                // 二修语义：process_inner 末尾只 truncate 不重排，push 会把召回
+                // 压到第一页外）。质量门降级条目保持尾部保可达的旧语义。
                 let at = if memo_worse {
                     all_candidates.len()
                 } else {
-                    insert_at
+                    if !start_fixed {
+                        // 这组还没有落点：学过的优先于其它覆盖全部输入的候选，只有上一
+                        // 上屏词与其中某条的关联明显更强时排到它后面（同句子插入处，
+                        // `learned_insert_pos`）
+                        cursor = self.learned_insert_pos(
+                            &all_candidates,
+                            gt.as_str(),
+                            &resolved_py,
+                            &best_syllables,
+                        );
+                        start_fixed = true;
+                    }
+                    cursor.min(all_candidates.len())
                 };
                 all_candidates.insert(
                     at,
@@ -3860,7 +4226,8 @@ impl Engine {
                     },
                 );
                 if !memo_worse {
-                    insert_at += 1;
+                    cursor = at + 1;
+                    placed_any = true;
                 }
             }
         } else {
@@ -3887,16 +4254,50 @@ impl Engine {
                         && self.freq.counts.get(t).copied().unwrap_or(0) >= 1
                 })
                 .collect();
+            // 强弱序同 green_memo 命中分支（memo_strength_cmp）；恢复的
+            // 条目没有学习时读音，读音由文本反推。
+            let memo_fallback_py = best_syllables.join(" ");
             recovered.sort_by(|a, b| {
-                b.1.cmp(&a.1).then_with(|| {
-                    let ra = self.freq.recent_score(&a.0);
-                    let rb = self.freq.recent_score(&b.0);
-                    rb.cmp(&ra)
-                })
+                self.memo_strength_cmp(
+                    input,
+                    &memo_fallback_py,
+                    (a.0.as_str(), a.1, None),
+                    (b.0.as_str(), b.1, None),
+                )
             });
-            // 降序迭代 + 插入位锚定（与 green_memo 命中分支同语义：
-            // haibucuoa 啊×4 被同名候选顶替、爱×2 头插霸屏的强度序倒挂修复）。
-            let mut insert_at = 0usize;
+            // 降序迭代 + 从 anchor 起按强弱序相邻排列，语义与 green_memo
+            // 命中分支完全相同，见那里的注释。
+            let anchor: Option<usize> = recovered
+                .iter()
+                .filter(|(gt, _)| !self.removed_texts.contains(gt))
+                .filter_map(|(gt, _)| {
+                    all_candidates
+                        .iter()
+                        .position(|c| c.is_sentence && c.text.as_ref() == gt.as_str())
+                })
+                .next();
+            let mut start_fixed = anchor.is_some();
+            let mut cursor = anchor.unwrap_or(0);
+            let mut placed_any = false;
+            // 同一输入下其余记忆条目的文本：碎拼清理不动它们（见
+            // green_memo 命中分支的清理处注释）。
+            let memo_texts: Vec<String> = recovered
+                .iter()
+                .filter(|(t, _)| !self.removed_texts.contains(t))
+                .map(|(t, _)| t.clone())
+                .collect();
+            let debug_memo = std::env::var_os("X1_DEBUG_MEMO_LIFT").is_some();
+            if debug_memo {
+                eprintln!(
+                    "[memo-recover] anchor={anchor:?} 入口候选: {:?} 条目: {:?}",
+                    all_candidates
+                        .iter()
+                        .take(6)
+                        .map(|c| (&*c.text, c.is_sentence))
+                        .collect::<Vec<_>>(),
+                    recovered
+                );
+            }
             for (gt, gf) in recovered.into_iter() {
                 if self.removed_texts.contains(&gt) {
                     continue;
@@ -3918,9 +4319,28 @@ impl Engine {
                     .iter()
                     .position(|c| c.text.as_ref() == gt.as_str())
                 {
-                    // 在场：不移动（统一排序/上下文裁决其排位），只为更弱
-                    // 缺席条目锚定插入位。
-                    insert_at = insert_at.max(pos + 1);
+                    if debug_memo {
+                        eprintln!(
+                            "[memo-recover] gt={gt} 在场 @{pos} 句={}",
+                            all_candidates[pos].is_sentence
+                        );
+                    }
+                    if all_candidates[pos].is_sentence {
+                        // 在场的绿词：挪到这组的当前位（原位在当前位之前时当前位
+                        // 减一，见 green_memo 命中分支）
+                        let item = all_candidates.remove(pos);
+                        if pos < cursor {
+                            cursor = cursor.saturating_sub(1);
+                        }
+                        let at = cursor.min(all_candidates.len());
+                        all_candidates.insert(at, item);
+                        cursor = at + 1;
+                        placed_any = true;
+                    } else if !placed_any {
+                        // 在场的词库整词：不移动，见 green_memo 命中分支
+                        cursor = cursor.max(pos + 1);
+                        start_fixed = true;
+                    }
                     continue;
                 }
                 // 同拼音碎拼清理（bendishishi 案例：学过
@@ -3948,6 +4368,9 @@ impl Engine {
                         if c.pinyin.as_ref() != recovered_py.as_str() {
                             return true;
                         }
+                        if memo_texts.iter().any(|t| t.as_str() == c.text.as_ref()) {
+                            return true;
+                        }
                         if memo_q >= quality(c.text.as_ref()) {
                             removed.push(c.text.to_string());
                             return false;
@@ -3964,8 +4387,21 @@ impl Engine {
                 let at = if recovered_worse {
                     all_candidates.len()
                 } else {
-                    insert_at
+                    if !start_fixed {
+                        // 同 green_memo 命中分支：学过的优先，上下文关联更强的在前
+                        cursor = self.learned_insert_pos(
+                            &all_candidates,
+                            gt.as_str(),
+                            &recovered_py,
+                            &best_syllables,
+                        );
+                        start_fixed = true;
+                    }
+                    cursor.min(all_candidates.len())
                 };
+                if debug_memo {
+                    eprintln!("[memo-recover] gt={gt} 缺席 → 插入 @{at} worse={recovered_worse}");
+                }
                 all_candidates.insert(
                     at,
                     Candidate {
@@ -3982,7 +4418,8 @@ impl Engine {
                     },
                 );
                 if !recovered_worse {
-                    insert_at += 1;
+                    cursor = at + 1;
+                    placed_any = true;
                 }
             }
         }
@@ -3994,7 +4431,7 @@ impl Engine {
             .iter()
             .all(|s| crate::pinyin::is_valid_syllable_pub(s))
         {
-            self.context_phonetic_rescue(&best_syllables, &mut all_candidates);
+            self.context_phonetic_rescue(input, &best_syllables, &mut all_candidates);
         }
 
         // 最终候选数量保险丝：排序+整句插入完成后截断。
@@ -4009,6 +4446,11 @@ impl Engine {
         if correct {
             self.maybe_correct(input, &mut all_candidates);
         }
+
+        // 荒谬橙词整类门控：字面已能
+        // 组成通顺整句时，剔除「非词库整词 + 内部搭配覆盖率不足」的橙词——它们是
+        // 同字母串另类切分的单字拼凑（biangeng→bi'ang'eng），不是用户想要的纠错。
+        self.prune_nonsense_corrections(&mut all_candidates);
 
         // 固定候选槽位插入：一切排序/提升完成后的最后一步，
         // 固定项压过 green_memo/整句/上下文（详见 pins.rs 头注）。
@@ -4073,7 +4515,7 @@ impl Engine {
     /// 单词候选。精确命中（≤1 条）时不出前缀补全（dog 不出 dogma）；未精确命中
     /// 且输入 ≥3 字符**切不出完整拼音**时才出前缀补全（≤3 条 freq 降序）——
     /// chi/shi 这类合法拼音不出补全噪音（chi→child 会抢「吃」的 space 提交）。
-    /// 排位（用户定稿 + 重叠保护 + 确定>猜测 二修）：
+    /// 排位（定稿 + 重叠保护 + 确定>猜测 二修）：
     /// ① 紧跟第一个**白色词库整词**（多字白词）之后（morning 排末日后）；
     /// ② 无词级锚点：英文精确命中让过全部猜测类（绿/紫/橙）排其前（happy 案）；
     ///    可完整切分为拼音（sun/men 类重叠串）再让首个白色单字（sun→孙 在前）；
@@ -4106,8 +4548,8 @@ impl Engine {
         if injected.is_empty() {
             return;
         }
-        // 排位三修·终版（实测 happy 排「哈珀培养/哈珀」后定稿
-        // 「与英文匹配度最高的 happy 在第三位不合理」）：
+        // 排位三修·终版（实测案例：happy 排在「哈珀培养/哈珀」之后，
+        // 与英文匹配度最高的 happy 在第三位不合理）：
         // **英文精确命中的唯一让位者 = 拼音覆盖整个输入的白色候选**——判据
         // 与 consumed_lens 规则①「前缀扩展」同源（候选拼音去空格以输入为前缀）：
         //   · 不是 "bushi" 覆盖 bus ✓、问题 "wenti" 覆盖 went ✓、我们 "women"
@@ -4491,7 +4933,45 @@ impl Engine {
     ///
     /// 模糊音互斥：用户已开启的对子（expand_syllable 已覆盖该变体）跳过
     /// ——查询扩展已让变体作为正常候选出现，营救是重复。
-    fn context_phonetic_rescue(&self, best_syllables: &[&str], candidates: &mut Vec<Candidate>) {
+    /// 荒谬橙词整类门控。
+    ///
+    /// 同字母串常有同分的另一种切分（biangeng = bian'geng / bi'ang'eng）。纠错/
+    /// 营救各路径会把后者的单字拼凑（必昂鞥）标橙塞进前排，即使字面已能组成覆盖
+    /// 全输入的通顺整句（个人信息变更）。这里在候选装配完成后统一剔除：
+    /// **字面有绿句** 且 **橙词不是词库整词、按自身读音切词后内部搭配覆盖率不足**
+    /// （含无证据的相邻单字）→ 视为拼凑噪声剔除。词库整词（中国/中国人/平整）与
+    /// 全覆盖的多词纠错（中国人民）保留，真营救不受影响。整类判据，非个案补丁。
+    fn prune_nonsense_corrections(&self, cands: &mut Vec<Candidate>) {
+        // 逃生口（A/B 与回退用）：设 X1_NONSENSE_PRUNE_OFF 关闭本门控。
+        if std::env::var_os("X1_NONSENSE_PRUNE_OFF").is_some() {
+            return;
+        }
+        if !cands.iter().any(|c| c.is_sentence) {
+            return;
+        }
+        cands.retain(|c| {
+            if !c.is_correction {
+                return true;
+            }
+            let syl: Vec<&str> = c.pinyin.split_whitespace().collect();
+            if syl.is_empty() {
+                return true;
+            }
+            let ws = self.split_text_anchored(&c.text, &syl);
+            if ws.len() < 2 {
+                return true; // 单词纠错（中国/平整）保留
+            }
+            let (nz, links, _) = self.chain_evidence_internal(&ws);
+            nz >= links // 全覆盖保留；含无证据单字拼凑剔除
+        });
+    }
+
+    fn context_phonetic_rescue(
+        &self,
+        input: &str,
+        best_syllables: &[&str],
+        candidates: &mut Vec<Candidate>,
+    ) {
         // 门控：发音营救归「发音混淆纠错」子开关
         // 统管——曾短暂拆为独立开关，用户指出两者看起来是一回事（拆分依据
         // 是引擎内部触发条件，用户不可见），已合并回。
@@ -4512,6 +4992,8 @@ impl Engine {
         // 变体探索预算（性能：每个变体一次 decode_sentence，封顶 6 次）
         let mut dp_budget = 6usize;
         let mut rescued: Vec<Candidate> = Vec::new();
+        // 依据是「字面读法不成立」的产出：排到首条绿词前面（见函数注释）
+        let mut ahead_of_green: Vec<Candidate> = Vec::new();
         let existing: std::collections::HashSet<String> = candidates
             .iter()
             .map(|c| c.text.as_ref().to_owned())
@@ -4568,7 +5050,13 @@ impl Engine {
                             }
                             let mut c = w;
                             c.is_correction = true;
-                            rescued.push(c);
+                            // 字面没有任何整词 = 字面读法不成立 → 可排到绿词前面；
+                            // 只是上文强证据（字面有像样的读法）→ 仍排在其后
+                            if literal_has_exact_word {
+                                rescued.push(c);
+                            } else {
+                                ahead_of_green.push(c);
+                            }
                         }
                     }
                 }
@@ -4627,13 +5115,46 @@ impl Engine {
                     } else {
                         var_nz * lit_links > lit_nz * var_links.max(1)
                     };
+                    // 字面整词守卫：字面已有同跨度
+                    // 整词（weifafanzui→违法犯罪）是「字面读法成立」的最强证据，但
+                    // 整词不是整句、不进上面的字面基线（基线按词间链算，整词没有
+                    // 内部边）——旧条件于是把它当「字面无整句」，走最宽松分支，
+                    // 半覆盖的弱变体凭 1 条链接就放行（var_ev=16 var_cov=1/2
+                    // lit_cov=0/0）。判据与词级分支同源（literal_has_exact_word）：
+                    // 字面已有同跨度整词时，句级营救不触发。评测 A/B：
+                    // 守卫开关 6653 句输出逐项一致，零误伤。
+                    let lit_word_blocks = literal_has_exact_word;
                     // 门槛（三重）：链证据达标 + 显著超字面（GAP）
                     // + **内部链接覆盖率优于字面**（单点碰巧不构成整句证据）。
-                    if var_ev >= Self::CONTEXT_RESCUE_MIN_LINK
+                    if !lit_word_blocks
+                        && var_ev >= Self::CONTEXT_RESCUE_MIN_LINK
                         && var_ev >= lit_ev + Self::CONTEXT_RESCUE_GAP
                         && var_internal >= Self::CONTEXT_RESCUE_MIN_LINK
                         && coverage_better
                     {
+                        // 「还没打完」的三个条件（见函数注释）：只差最后一个字母、
+                        // 补全读法路径分更高、末音节上没有常用字而延长音节上有
+                        let is_extension =
+                            i + 1 == n && var.len() == orig.len() + 1 && var.starts_with(orig);
+                        let mut extension_outranks = false;
+                        if is_extension {
+                            let lit_score = candidates
+                                .iter()
+                                .filter(|c| c.is_sentence && c.text.chars().count() == n)
+                                .map(|c| c.sentence_score)
+                                .max();
+                            let lit_top = self.top_single_char_freq(orig);
+                            let var_top = self.top_single_char_freq(&var);
+                            extension_outranks = lit_score
+                                .is_some_and(|ls| var_best.sentence_score > ls)
+                                && var_top > lit_top.saturating_mul(2);
+                            if std::env::var_os("X1_DEBUG_RESCUE").is_some() {
+                                eprintln!(
+                                    "[rescue-延长] 变体路径分={} 字面={:?} 末音节最常用字 {}={} 延长后 {}={}",
+                                    var_best.sentence_score, lit_score, orig, lit_top, var, var_top
+                                );
+                            }
+                        }
                         let mut c = var_best;
                         if std::env::var_os("X1_DEBUG_RESCUE").is_some() {
                             eprintln!(
@@ -4643,16 +5164,63 @@ impl Engine {
                         }
                         c.is_sentence = false; // 橙色纠错身份（猜测），非绿词
                         c.is_correction = true;
-                        rescued.push(c);
+                        if extension_outranks {
+                            ahead_of_green.push(c);
+                        } else {
+                            rescued.push(c);
+                        }
                     }
                 }
             }
         }
 
+        // 先放「排在其后」的那拨（紧随第一个正常候选之后，旧语义不变）
+        let behind = rescued.len();
         if !rescued.is_empty() {
             let insert_pos = candidates.len().min(1);
             candidates.splice(insert_pos..insert_pos, rescued);
         }
+        if !ahead_of_green.is_empty() {
+            let at = match candidates.iter().position(|c| c.is_sentence) {
+                // 首位不是绿词：用户还在打字的中途态，保持旧位
+                None => candidates.len().min(1),
+                // 首条绿词是用户在这个输入下学过的：学过的优先，排它后面
+                Some(pos) if self.learned_green(input, &candidates[pos].text) => {
+                    (pos + 1).min(candidates.len())
+                }
+                Some(pos) => pos,
+            };
+            if std::env::var_os("X1_DEBUG_RESCUE").is_some() {
+                eprintln!(
+                    "[rescue-排位] 排到绿词前 {} 条（位置 {at}）；排在其后 {behind} 条",
+                    ahead_of_green.len()
+                );
+            }
+            candidates.splice(at..at, ahead_of_green);
+        }
+    }
+
+    /// 某个音节上最常用单字的词频（没有单字 → 0）。营救排位用它判断「末音节上
+    /// 有没有常用字」（bin 斌 1000 / bing 病 5540）。
+    fn top_single_char_freq(&self, syl: &str) -> u32 {
+        self.dict
+            .query(&[syl])
+            .iter()
+            .filter(|c| c.text.chars().count() == 1)
+            .map(|c| c.base_freq)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// 用户在这个输入下学过的绿词（green_memo 命中，或 input_mappings 持久全集里有）。
+    /// 营救候选的排位用它让位：学过的优先于「另一种读法更合理」的推断。
+    fn learned_green(&self, input: &str, text: &str) -> bool {
+        self.green_memo
+            .get(input)
+            .is_some_and(|v| v.iter().any(|(t, _, _)| t.as_str() == text))
+            || self
+                .input_mappings
+                .contains_key(&(input.to_string(), text.to_string()))
     }
 
     /// 搭配链证据：词序列相邻对的 bigram（用户优先+种子回退）+ collocation
@@ -5491,6 +6059,24 @@ impl Engine {
         self.user_words.get(text).cloned()
     }
 
+    /// 测试辅助：按完整读音规则把 `keys` 补成 `text` 的完整全拼（见 reading.rs）。
+    /// `keys` 是按键串（可含空格）；补不出来时原值返回。
+    #[cfg(test)]
+    pub fn full_reading_for_test(&self, keys: &str, text: &str) -> Option<String> {
+        Some(self.full_reading(text, keys))
+    }
+
+    /// 测试辅助：绿词记忆里某条的记忆读音（第三元；没学过为 None）。
+    #[cfg(test)]
+    pub fn green_memo_reading_for_test(&self, input: &str, text: &str) -> Option<String> {
+        self.green_memo
+            .get(input)?
+            .iter()
+            .find(|(t, _, _)| t == text)?
+            .2
+            .clone()
+    }
+
     /// 测试辅助：检查某词是否已记入 freq.counts（用户选过）。系统词去重后不写
     /// user_words，但 freq.counts 应记录选择次数。
     #[cfg(test)]
@@ -5781,7 +6367,7 @@ impl Engine {
             return seg.len();
         }
         if crate::pinyin::is_jianpin(input) {
-            // 撇号是分隔符不是音节（审计发现：n'h 曾被数成 3，
+            // 撇号是分隔符不是音节（n'h 曾被数成 3，
             // 选中 2 字词误判分步并残留字母）。
             return input.chars().filter(|c| *c != '\'').count();
         }
@@ -5855,7 +6441,14 @@ impl Engine {
         let mut out = syls;
         let rest = &input[compact.len()..];
         if !rest.is_empty() {
-            out.extend(self.syllable_segmentation(rest));
+            let mut rest_segs = self.syllable_segmentation(rest);
+            // 剩余部分以手动 ' 开头（bi 后打 ' 曾预上屏成 bi''）：
+            // 该 ' 的段界由 join 与前一音节之间补上，切分结果的首个空段是重复的
+            //（bi + ' → ["bi","",""] → bi''），去掉；上屏本就只消费一个 '。
+            if rest.starts_with('\'') && rest_segs.first().map(String::is_empty).unwrap_or(false) {
+                rest_segs.remove(0);
+            }
+            out.extend(rest_segs);
         }
         out
     }
@@ -6039,7 +6632,7 @@ impl Engine {
     /// ② 其余按最优切分（FULL_ONLY → token 混合 → parse 贪心）的前 n 音节
     ///    偏移——正常剩余音节保留语义（zhonggr→中国 consumed=6 留 r；
     ///    zaijianh→再见 consumed=7 留 h；jiegw→结果 consumed=4 留 w）。
-    /// ③ **前缀候选按自身读音消费**（两轮报障收敛）：候选拼音
+    /// ③ **前缀候选按自身读音消费**：候选拼音
     ///    （去分隔符）是输入的**前缀**时，消费数 = 候选自身字母长度——
     ///    只吃该候选真正解释的字母，剩余原样留在 buffer。
     ///    · bendana + 笨蛋(ben dan=6) → 6，留 a（跨段橙词，选举边界只有
@@ -6090,7 +6683,7 @@ impl Engine {
                     // 候选都按候选自身读音对齐，避免逐字符基数在 zh/sh 处少/多消费。
                     pos
                 } else if c.is_correction {
-                    // 橙词纠错候选全消费（实测 nihoa→你好 报障）：
+                    // 橙词纠错候选全消费（实测 nihoa→你好）：
                     // 纠错假设解释的是**整个输入串**（变体与输入恒差编辑距离 1），
                     // 按候选拼音走前缀规则只吃到 ni'h、把 oa 留在预编辑里当简拼
                     // 尾巴——选中后残留无意义字母。选中纠错 = 用户确认了整个

@@ -474,10 +474,13 @@ fn calc_candidates(expr: &str) -> Option<Vec<Candidate>> {
 
 /// 单条 Emoji：`ch` = 字符（可能多 codepoint），`kw` = 拼音关键字（前缀
 /// 过滤），`common` = 是否进「常用」档。
-pub(crate) struct Emoj {
-    ch: &'static str,
-    kw: &'static [&'static str],
-    common: bool,
+///
+/// 公开给符号面板导出工具（`symbol_catalog` bin）与后续 mac 面板复用；
+/// 引擎外不要直接改表，分类/顺序见 [`EMOJI_GROUPS`]。
+pub struct Emoj {
+    pub ch: &'static str,
+    pub kw: &'static [&'static str],
+    pub common: bool,
 }
 
 macro_rules! emoj {
@@ -486,6 +489,46 @@ macro_rules! emoj {
 }
 
 include!("emoji_table.rs");
+
+/// 面板分组（名称 / 拼音别名 / 条目数），顺序与 [`EMOJ_TABLE`] 一致。
+///
+/// 数量 = 该组在表里的连续条目数；改表（加/删/挪条目）必须同步这里，
+/// `test_emoji_group_counts_match_table` 守护总数，`test_emoji_groups_cover_table`
+/// 守护「分组切开后与扁平表逐项一致」。
+///
+/// 别名只用于面板内打字过滤（输入 `huobi`/`dongwu` 直接收窄到该组），
+/// 不是斜杠触发词——`/e` 仍是唯一入口（红线：不新增分类触发词）。
+pub const EMOJI_GROUPS: &[(&str, &str, usize)] = &[
+    ("表情·笑", "xiao", 13),
+    ("表情·爱", "ai", 19),
+    ("表情·状态", "zhuangtai", 50),
+    ("手势", "shoushi", 30),
+    ("人物与庆祝", "renwu", 31),
+    ("动物", "dongwu", 82),
+    ("食物", "shiwu", 85),
+    ("植物自然", "zhiwu", 39),
+    ("物品科技", "wupin", 64),
+    ("符号", "fuhao", 22),
+    ("旗帜", "qizhi", 61),
+];
+
+/// 按 [`EMOJI_GROUPS`] 切出分组视图（面板/导出工具用）。
+///
+/// 返回空 Vec 仅当分组表为空；分组数量与总条目对不上时按可用区间截断
+/// （测试会先失败，运行时不做维护逻辑——部署期导出工具只读）。
+pub fn emoji_groups() -> Vec<(&'static str, &'static str, &'static [Emoj])> {
+    let mut out = Vec::with_capacity(EMOJI_GROUPS.len());
+    let mut start = 0usize;
+    for &(name, alias, count) in EMOJI_GROUPS {
+        let end = (start + count).min(EMOJ_TABLE.len());
+        if start > end {
+            break;
+        }
+        out.push((name, alias, &EMOJ_TABLE[start..end]));
+        start = end;
+    }
+    out
+}
 
 /// 前缀匹配（大小写不敏感——DLL 斜杠模式把输入字母统一转小写，表内
 /// 关键字保留 CamelCase 可读性）。双向：关键字以输入开头（渐进过滤）或
@@ -620,6 +663,33 @@ mod tests {
         let full = dispatch("/emoj", true).unwrap().len();
         let common = dispatch("/emoj", false).unwrap().len();
         assert!(full >= common);
+    }
+
+    #[test]
+    fn test_emoji_group_counts_match_table_and_cover_all() {
+        // 面板分组是显式数据（不是源码注释）：总数必须与表一致，否则面板会丢条目。
+        let sum: usize = EMOJI_GROUPS.iter().map(|(_, _, n)| *n).sum();
+        assert_eq!(sum, EMOJ_TABLE.len(), "分组条目数之和必须等于 Emoji 表长度");
+        for (name, alias, count) in EMOJI_GROUPS {
+            assert!(!name.is_empty(), "分组名不能为空");
+            assert!(!alias.is_empty(), "分组拼音别名不能为空（面板打字过滤用）");
+            assert!(*count > 0, "分组 {name} 不能是空组");
+        }
+        // 切分必须逐项覆盖、无重叠（按顺序拼接后与扁平表完全一致）。
+        let mut flat: Vec<&str> = Vec::new();
+        for (_, _, items) in emoji_groups() {
+            for e in items {
+                flat.push(e.ch);
+            }
+        }
+        let table: Vec<&str> = EMOJ_TABLE.iter().map(|e| e.ch).collect();
+        assert_eq!(flat, table, "分组切分必须逐项覆盖整表且顺序不变");
+        // 首组/末组边界锚点：防止整表被整体挪动后分组语义漂移。
+        assert_eq!(emoji_groups()[0].2[0].ch, "😀");
+        assert_eq!(
+            emoji_groups().last().unwrap().2.last().unwrap().ch,
+            EMOJ_TABLE.last().unwrap().ch
+        );
     }
 
     #[test]

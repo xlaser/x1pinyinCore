@@ -28,6 +28,13 @@ extern crate alloc;
 /// 绝不落系统临时目录（避免大量种子副本撑满系统临时盘，详见模块文档）。
 pub mod test_tmp;
 
+/// 用户数据目录的只读解析（指针 → 自定义目录 / 默认目录），给「只需要知道库在哪」的
+/// 工具用（行为回放、调试工具）；定位不到就报 `None`，不猜成别的目录。运行时的权威
+/// 实现在引擎服务与 mac 输入法各处，见模块文档。
+pub mod data_dir;
+
+/// 符号/表情面板目录：分类分组导出 + Windows 面板 C++ 头生成。
+pub mod catalog;
 pub mod char_freq; // 公开供 freq_rebuild 等维护工具使用
 /// 竞争频率存储（「退化」通道）：同音/组词/整句三层竞争的
 /// 选择分布，供词频进化+退化。
@@ -42,6 +49,9 @@ mod eval;
 /// 整句正确率评测基线：固定语料 + Top1/Top3/字级准确率 + 错误归因 + JSON 落盘。
 #[cfg(test)]
 mod eval_baseline;
+/// 整句评测扩充集：sentences_ext.tsv 的解析与守护（6154 句，冷热标注）。
+#[cfg(test)]
+mod eval_ext;
 /// 同音绿词评测：单字口语 + 混合句；正句 vs 同音替换负样本。
 #[cfg(test)]
 mod eval_green_homophone;
@@ -64,6 +74,9 @@ mod grammar;
 /// `GrammarMicroInfo`（跨 crate 可达）。
 pub mod grammar_micro;
 mod lm;
+/// POS 因子化 LM 先验：`assets/x1lm.bin` 的解码与查询。
+/// pub 与 grammar_micro 同例（诊断工具经 Engine API 消费 Info）。
+pub mod lm_factor;
 /// 只读文件映射（mmap，零依赖平台 FFI；词典编译缓存零拷贝装载用）。
 mod mmap_file;
 mod pinyin;
@@ -74,10 +87,9 @@ mod platform;
 pub mod quickcmds;
 /// 学习型排序器权重（ranker_trainer 工具生成；全 0 = 未训练）。
 pub mod ranker_weights;
-/// 纯 Rust SHA-256（零依赖）：评测报告的文件溯源哈希。
-/// 测试/评测专用——原实现 shell out `shasum`，在 Windows 上静默失败
-/// （无可执行文件），报告里的 db/corpus sha256 恒为 "unknown"。
-#[cfg(test)]
+/// 纯 Rust SHA-256（零依赖）：扩展词库合并键（`storage::ext_cache`）
+/// + 评测报告的文件溯源哈希。后者原实现 shell out `shasum`，在 Windows 上
+/// 静默失败（无可执行文件），报告里的 db/corpus sha256 恒为 "unknown"。
 mod sha256;
 /// 双拼方案（builtin_by_id/from_json 供引擎服务配置总线）。
 pub mod shuangpin;

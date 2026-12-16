@@ -9,6 +9,10 @@ use rusqlite::Connection;
 use std::path::Path;
 
 /// 用户库携带的全部表（迁移逐表拷贝；顺序无关，均为独立表）。
+///
+/// 清单补漏：此前只有前 9 张，`user_english_counts` 与 `competition` 两张
+/// 不在清单里——旧单库迁到双库时它们的数据不进新库，种子复制成系统库时也没被
+/// 删掉。同批加入个人学习成果层的两张新表。
 pub(crate) const USER_TABLES: &[&str] = &[
     "user_words",
     "user_input_mappings",
@@ -19,6 +23,11 @@ pub(crate) const USER_TABLES: &[&str] = &[
     "user_blacklist",
     "user_pins",
     "user_phrases",
+    "user_english_counts",
+    "competition",
+    "competition_totals",
+    "user_x1dict_edits",
+    "learning_spreaded",
 ];
 
 /// 属于用户侧的 db_meta 键（迁移时从旧库带走；种子侧键留在 dict.db）。
@@ -93,6 +102,18 @@ impl crate::storage::Storage {
         // 建新用户库：**只建用户角色表**（分离后单文件只含自己角色的表）
         let user_conn = Connection::open(user_db)?;
         user_conn.busy_timeout(std::time::Duration::from_millis(3000))?;
+        // 新建的空用户库以 1024 页建库（落盘写放大优化，同
+        // `Storage::open_raw` 的用户库分支）：必须在第一页写入之前设——这里还没切
+        // WAL，建表前直接设即可。库已有页（重入）则不动。
+        {
+            let pages: i64 = user_conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            if pages == 0 {
+                user_conn.execute_batch(&format!(
+                    "PRAGMA page_size = {};",
+                    crate::storage::repage::TARGET_PAGE_SIZE
+                ))?;
+            }
+        }
         let mut user = crate::storage::Storage {
             dict: user_conn,
             user: None,

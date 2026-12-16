@@ -336,7 +336,9 @@ impl crate::engine::Engine {
         }
 
         let last = syllables.last().unwrap();
-        let is_last_valid = crate::pinyin::is_valid_syllable_pub(last);
+        // 单字母辅音（伪音节 m 等）按首字母前缀态走下方 mixed 分支，不走完整音节精确查询
+        let is_last_valid = crate::pinyin::is_valid_syllable_pub(last)
+            && !crate::pinyin::is_lone_consonant_prefix(last);
         let mut result = Vec::new();
 
         // 混合简拼判据：
@@ -494,7 +496,10 @@ impl crate::engine::Engine {
             // 注：单字符末尾的简拼场景已由 is_hybrid 分支处理
             let valid_end = syllables
                 .iter()
-                .position(|s| !crate::pinyin::is_valid_syllable_pub(s))
+                .position(|s| {
+                    !crate::pinyin::is_valid_syllable_pub(s)
+                        || crate::pinyin::is_lone_consonant_prefix(s)
+                })
                 .unwrap_or(syllables.len());
             let complete = &syllables[..valid_end];
             let initials: String = syllables[valid_end..].iter().copied().collect();
@@ -567,11 +572,11 @@ impl crate::engine::Engine {
 
 /// 运行时统计快照（宿主偏好设置「运行信息」展示用）。
 ///
-/// 只读、纯计数（无字符串/无分配），供管理界面展示"引擎这边有多少东西"。
+/// 只读、纯值（无字符串/无分配），供管理界面展示"引擎这边有多少东西"。
 /// 不含进程内存：那是宿主进程的数据，由服务侧取（GetProcessMemoryInfo）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EngineRuntimeStats {
-    /// 统一词索引条数 = 系统词 + 用户词（Trie 里可查的全部词条）
+    /// 统一词索引条数 = 系统词 + 生效扩展词 + 用户词（Trie 里可查的全部词条）
     pub dict_entries: usize,
     /// 用户词（自造词 + 学习固化）
     pub user_words: usize,
@@ -585,6 +590,10 @@ pub struct EngineRuntimeStats {
     pub seed_bigram_rows: usize,
     /// 固定候选条数
     pub pins: usize,
+    /// 打字用的基底是扩展词库合并基底（系统词库 + 打开着的分类）。
+    pub ext_dict_active: bool,
+    /// 扩展词库有改动、合并文件还没重算出来。
+    pub ext_rebuild_pending: bool,
 }
 
 impl crate::engine::Engine {
@@ -598,6 +607,8 @@ impl crate::engine::Engine {
             bigrams: self.freq.user_bigram.len_stats().1,
             seed_bigram_rows: self.freq.seed_bigram.rows(),
             pins: self.pin_count(),
+            ext_dict_active: self.ext_loaded_key.is_some(),
+            ext_rebuild_pending: self.ext_rebuild_pending(),
         }
     }
 }

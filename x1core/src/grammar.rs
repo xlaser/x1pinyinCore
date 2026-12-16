@@ -61,6 +61,30 @@ pub(crate) fn colloc_key(prev: &str, curr: &str) -> u64 {
     h
 }
 
+/// 带命名空间前缀的口语搭配键：FNV-1a((ns+prev)\0curr)，不分配堆内存。
+///
+/// 量词选择表的行以 `ns = "clsel:"` + 量词入库（prev 列 =
+/// `"clsel:件"`），与真实词的键空间隔离：口语动宾通道（prev 是真词）与
+/// `split_variant` 永远查不到它，只有 `lm.rs::clsel_key` 的归一查询经本函数
+/// 命中——`X1_CLSEL=0` 即完全关断，整表 `LIKE 'clsel:%'` 可识别可回滚。
+/// 查询侧把 ns 与量词作为两个切片喂哈希，结果恒等于
+/// `colloc_key("clsel:件", curr)`（守护测试钉死，入库/查询两侧不漂移）。
+pub(crate) fn colloc_key_ns(ns: &str, prev: &str, curr: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in ns
+        .as_bytes()
+        .iter()
+        .copied()
+        .chain(prev.as_bytes().iter().copied())
+        .chain([0u8])
+        .chain(curr.as_bytes().iter().copied())
+    {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 /// OOV 构词后缀 → 粗类（短词/自造词没有 PFR 词性时的兜底）。
 /// 只做保守的单字后缀，避免把生词硬塞进错误词性。
 fn suffix_coarse(word: &str) -> Option<&'static str> {
@@ -147,11 +171,16 @@ const KNOWN_POS_MASK: u16 = {
     mask
 };
 
-/// 词性表的紧凑行：mask + 粗类 id，不再为每个词保留独立 String。
+/// 词性表的紧凑行：mask + 粗类 id + 名动词标记，不再为每个词保留独立 String。
+///
+/// `nominal`：主导词性是名动词（PFR 细标签 vn，如 挑战/活动/决定）——句法上
+/// 名词性（可受「的」修饰），但粗类位图把它并在 v 里。只供 的/地/得 槽
+/// 把它按名词处理，其它消费面不看。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PosEntry {
     mask: u16,
     coarse: u8,
+    nominal: bool,
 }
 
 /// 词性只读表（紧凑内存表示）。
@@ -185,13 +214,17 @@ impl PosTable {
     }
 
     /// 追加一行；输入必须按词字典序。同词后写覆盖（与旧 HashMap insert 相同）。
-    fn push_sorted(&mut self, word: &str, mask: u16, coarse: u8) {
+    fn push_sorted(&mut self, word: &str, mask: u16, coarse: u8, nominal: bool) {
         if let Some(&(off, len)) = self.spans.last() {
             let prev = &self.words[off as usize..(off + len) as usize];
             debug_assert!(prev <= word, "PosTable 输入必须按词字典序: {prev} > {word}");
             if prev == word {
                 if let Some(entry) = self.entries.last_mut() {
-                    *entry = PosEntry { mask, coarse };
+                    *entry = PosEntry {
+                        mask,
+                        coarse,
+                        nominal,
+                    };
                 }
                 return;
             }
@@ -199,7 +232,11 @@ impl PosTable {
         let off = self.words.len() as u32;
         self.words.push_str(word);
         self.spans.push((off, word.len() as u32));
-        self.entries.push(PosEntry { mask, coarse });
+        self.entries.push(PosEntry {
+            mask,
+            coarse,
+            nominal,
+        });
     }
 
     fn finish(mut self) -> Self {
@@ -212,14 +249,14 @@ impl PosTable {
     #[cfg(test)]
     fn from_rows<I>(rows: I) -> Self
     where
-        I: IntoIterator<Item = (String, u16, u8)>,
+        I: IntoIterator<Item = (String, u16, u8, bool)>,
     {
-        let mut rows: Vec<(String, u16, u8)> = rows.into_iter().collect();
+        let mut rows: Vec<(String, u16, u8, bool)> = rows.into_iter().collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         let mut table = Self::new();
         table.reserve(rows.len());
-        for (word, mask, coarse) in rows {
-            table.push_sorted(&word, mask, coarse);
+        for (word, mask, coarse, nominal) in rows {
+            table.push_sorted(&word, mask, coarse, nominal);
         }
         table.finish()
     }
@@ -268,9 +305,18 @@ impl PosTable {
         }
     }
 
+    /// 测试专用：直接设置某词的名动词标记。`upsert` / `remove` 重建时会保留
+    /// 既有行的标记。
+    #[cfg(test)]
+    fn set_nominal(&mut self, word: &str, on: bool) {
+        if let Some(i) = self.index(word) {
+            self.entries[i].nominal = on;
+        }
+    }
+
     #[cfg(test)]
     fn upsert(&mut self, word: &str, mask: u16, coarse: u8) {
-        let mut rows: Vec<(String, u16, u8)> = self
+        let mut rows: Vec<(String, u16, u8, bool)> = self
             .spans
             .iter()
             .zip(&self.entries)
@@ -279,26 +325,27 @@ impl PosTable {
                     self.words[off as usize..(off + len) as usize].to_string(),
                     entry.mask,
                     entry.coarse,
+                    entry.nominal,
                 )
             })
             .collect();
-        if let Some(row) = rows.iter_mut().find(|(w, _, _)| w == word) {
-            *row = (word.to_string(), mask, coarse);
+        if let Some(row) = rows.iter_mut().find(|(w, _, _, _)| w == word) {
+            *row = (word.to_string(), mask, coarse, row.3);
         } else {
-            rows.push((word.to_string(), mask, coarse));
+            rows.push((word.to_string(), mask, coarse, false));
         }
         *self = Self::from_rows(rows);
     }
 
     #[cfg(test)]
     fn remove(&mut self, word: &str) {
-        let rows: Vec<(String, u16, u8)> = self
+        let rows: Vec<(String, u16, u8, bool)> = self
             .spans
             .iter()
             .zip(&self.entries)
             .filter_map(|(&(off, len), entry)| {
                 let w = &self.words[off as usize..(off + len) as usize];
-                (w != word).then(|| (w.to_string(), entry.mask, entry.coarse))
+                (w != word).then(|| (w.to_string(), entry.mask, entry.coarse, entry.nominal))
             })
             .collect();
         *self = Self::from_rows(rows);
@@ -361,6 +408,146 @@ impl FuncCounts {
     }
 }
 
+/// `x1de_ctx` 的层编号（与构建脚本一致）：的/地/得 槽按
+/// 「前词, 后词」逐层回退，取第一个计数够的层——
+/// L3 `(前词, 后词)` → L2 `(前词, 后类)` → L1 `(前类, 后词)` → L0 `(前类, 后类)`。
+/// 「类」是主导词性的粗类、**名动词按名词**（挑战/活动/决定 可受「的」修饰，
+/// 却被粗类位图并在 v 里）；L2 的后类例外：动/名动合并，让「认真地 + 动」与
+/// 「新的 + 名动」留在同一层里由前词区分。
+const DE_CTX_L3: u8 = 3;
+const DE_CTX_L2: u8 = 2;
+const DE_CTX_L1: u8 = 1;
+const DE_CTX_L0: u8 = 0;
+
+/// 行的最小计数：低于此视为无证据、继续回退（入表口径 ≥2，同一常量）。
+const DE_CTX_MIN_COUNT: u64 = 2;
+
+/// 的/地/得 槽变体生成的最小分差：另一读法比现有读法高出至少这么多分才
+/// 生成变体。模型分是 log2×4 的整数档，2 分 ≈ 1.4 倍后验，挡住并列噪声。
+const DE_VARIANT_MARGIN: i32 = 2;
+
+/// 的/地/得 槽词级模型生产默认开关。`X1_DE_CTX=0` 关断：
+/// 忽略 `x1de_ctx`，回退旧的 `x1func_ctx` lift 模型（与老库同款行为）。
+/// 构造期读一次（GrammarModel::load），热路径零 env 读。
+pub(crate) fn de_ctx_default_enabled() -> bool {
+    !std::env::var("X1_DE_CTX")
+        .map(|v| v == "0")
+        .unwrap_or(false)
+}
+
+/// `x1de_ctx` 行键：FNV-1a(level 字节 + k1 + \0 + k2)，零分配。
+fn de_ctx_key(level: u8, k1: &str, k2: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in [level]
+        .into_iter()
+        .chain(k1.as_bytes().iter().copied())
+        .chain([0u8])
+        .chain(k2.as_bytes().iter().copied())
+    {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// 规则元素。锚词逐字匹配；类槽查词性位图（只认词性表里真实存在的词性）；
+/// 表槽查命名词表。
+pub(crate) enum PatternElem {
+    Anchor(String),
+    Class(u16),
+    Set(String),
+}
+
+pub(crate) struct PatternRule {
+    pub name: String,
+    elems: Vec<PatternElem>,
+    comp: i32,
+    bonus: i32,
+}
+
+/// 粗类代号 → 位值。
+fn class_bits(code: &str) -> Option<u16> {
+    Some(match code {
+        "n" => 1,
+        "v" => 2,
+        "a" => 4,
+        "d" => 8,
+        "r" => 16,
+        "m" => 32,
+        "t" => 64,
+        "f" => 128,
+        "p" => 256,
+        "c" => 512,
+        "u" => 1024,
+        _ => return None,
+    })
+}
+
+/// 把资产行编译成规则。非法元素或引用未定义词表 → 整条丢弃并报一行日志，绝不 panic
+/// （种子数据坏了最多这条规则不生效，不能让输入法起不来）。
+pub(crate) fn compile_patterns(
+    rows: Vec<crate::storage::pattern::PatternRow>,
+    sets: &HashMap<String, std::collections::HashSet<String>>,
+) -> Vec<PatternRule> {
+    let mut out = Vec::new();
+    for row in rows {
+        if !row.enabled {
+            continue;
+        }
+        let mut elems = Vec::new();
+        let mut bad = false;
+        for raw in row.seq.split('|') {
+            let e = raw.trim();
+            if let Some(inner) = e.strip_prefix("{#").and_then(|x| x.strip_suffix('}')) {
+                if !sets.contains_key(inner) {
+                    eprintln!(
+                        "[pattern] 规则 {} 引用未定义词表 {inner}，整条丢弃",
+                        row.name
+                    );
+                    bad = true;
+                    break;
+                }
+                elems.push(PatternElem::Set(inner.to_owned()));
+            } else if let Some(inner) = e.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
+                let mut mask = 0u16;
+                for code in inner.split(',') {
+                    match class_bits(code.trim()) {
+                        Some(b) => mask |= b,
+                        None => {
+                            eprintln!(
+                                "[pattern] 规则 {} 含非法词性代号 {}，整条丢弃",
+                                row.name, code
+                            );
+                            bad = true;
+                            break;
+                        }
+                    }
+                }
+                if bad {
+                    break;
+                }
+                elems.push(PatternElem::Class(mask));
+            } else if e.is_empty() {
+                eprintln!("[pattern] 规则 {} 有空元素，整条丢弃", row.name);
+                bad = true;
+                break;
+            } else {
+                elems.push(PatternElem::Anchor(e.to_owned()));
+            }
+        }
+        if bad || !(2..=3).contains(&elems.len()) {
+            continue;
+        }
+        out.push(PatternRule {
+            name: row.name,
+            elems,
+            comp: row.comp,
+            bonus: row.bonus,
+        });
+    }
+    out
+}
+
 /// 词性/语法模型。空模型 = 无词性资产（老库/内置模式），所有消费点返回 0。
 #[derive(Default)]
 pub(crate) struct GrammarModel {
@@ -395,6 +582,13 @@ pub(crate) struct GrammarModel {
     group_members: HashMap<String, Vec<String>>,
     /// 口语搭配：FNV(prev\0curr) → 共现次数（只服务 2 字词拆分变体）。
     colloc: HashMap<u64, u32>,
+    /// 的/地/得 槽词级上下文（`x1de_ctx`）：FNV(level,k1,k2) → 计数。
+    /// 空 = 老库 / `X1_DE_CTX=0`，回退 `func_ctx` 的 lift 模型。
+    de_ctx: HashMap<u64, FuncCounts>,
+    /// 可泛化组词规则（`x1pattern`）：启动一次编译进内存，热路径零 SQL。
+    pattern_rules: Vec<PatternRule>,
+    /// 规则引用的命名词表（`x1pattern_set`）。
+    pattern_sets: HashMap<String, std::collections::HashSet<String>>,
 }
 
 impl GrammarModel {
@@ -408,7 +602,9 @@ impl GrammarModel {
         pos_table.reserve(pos_rows);
         storage.for_each_pos_entry(|word, mask, dominant| {
             let coarse = class_id(coarse_class(dominant));
-            pos_table.push_sorted(word, mask, coarse);
+            // 名动词（vn）句法上名词性：的/地/得 槽按名词处理。
+            let nominal = dominant.starts_with("vn");
+            pos_table.push_sorted(word, mask, coarse, nominal);
         })?;
         model.pos = pos_table.finish();
 
@@ -448,6 +644,14 @@ impl GrammarModel {
                 "地" => model.total_di = model.total_di.saturating_add(count as u64),
                 "得" => model.total_de2 = model.total_de2.saturating_add(count as u64),
                 _ => {}
+            }
+        }
+
+        if de_ctx_default_enabled() {
+            for (level, k1, k2, de, di, de2) in storage.load_de_ctx()? {
+                model
+                    .de_ctx
+                    .insert(de_ctx_key(level, &k1, &k2), FuncCounts { de, di, de2 });
             }
         }
 
@@ -513,11 +717,88 @@ impl GrammarModel {
             model.colloc.insert(colloc_key(&prev, &curr), count);
         }
 
+        // 组词规则表：老库缺表 → 两张都空 → 空规则集，零行为变化。
+        model.pattern_sets = storage.load_pattern_sets()?;
+        model.pattern_rules = compile_patterns(storage.load_patterns()?, &model.pattern_sets);
+
+        // 标定用强度覆盖（生产不设）：`X1_PATTERN_OVERRIDE="rule=bonus[,rule=bonus]"`
+        // 只覆盖 bonus，便于同一份库扫强度网格，不必每格重建种子。
+        if let Ok(spec) = std::env::var("X1_PATTERN_OVERRIDE") {
+            for item in spec.split(',') {
+                let Some((name, val)) = item.split_once('=') else {
+                    continue;
+                };
+                match val.trim().parse::<i32>() {
+                    Ok(v) => {
+                        for r in model
+                            .pattern_rules
+                            .iter_mut()
+                            .filter(|r| r.name == name.trim())
+                        {
+                            r.bonus = v;
+                        }
+                    }
+                    Err(_) => eprintln!("[pattern] 覆盖项无法解析：{item}"),
+                }
+            }
+        }
+
         Ok(model)
     }
 
     pub(crate) fn is_active(&self) -> bool {
         !self.pos.is_empty() && !self.func_ctx.is_empty()
+    }
+
+    /// 规则命中判定：`prev2/prev1` 是紧邻上文的两个词，`cur` 是当前段。
+    /// 命中返回 `comp × 单字词数 + bonus`；未命中返回 None。
+    /// 三条硬规则：只认词性表里真实存在的词性（不回退）；只比文本；同一位置多规则命中取最大。
+    pub(crate) fn pattern_adjust(
+        &self,
+        prev2: Option<&str>,
+        prev1: Option<&str>,
+        cur: &str,
+    ) -> Option<i32> {
+        let mut best: Option<i32> = None;
+        for rule in &self.pattern_rules {
+            let words: Vec<&str> = match rule.elems.len() {
+                2 => match prev1 {
+                    Some(p1) => vec![p1, cur],
+                    None => continue,
+                },
+                _ => match (prev2, prev1) {
+                    (Some(p2), Some(p1)) => vec![p2, p1, cur],
+                    _ => continue,
+                },
+            };
+            let mut ok = true;
+            for (elem, word) in rule.elems.iter().zip(words.iter()) {
+                let hit = match elem {
+                    PatternElem::Anchor(a) => a.as_str() == *word,
+                    PatternElem::Class(mask) => self.pos.mask(word).is_some_and(|m| m & *mask != 0),
+                    PatternElem::Set(name) => self
+                        .pattern_sets
+                        .get(name)
+                        .is_some_and(|set| set.contains(*word)),
+                };
+                if !hit {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let singles = words.iter().filter(|w| w.chars().count() == 1).count() as i32;
+            let adj = rule.comp * singles + rule.bonus;
+            best = Some(best.map_or(adj, |b| b.max(adj)));
+        }
+        best
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pattern_rule_count(&self) -> usize {
+        self.pattern_rules.len()
     }
 
     /// 口语搭配表是否可用（拆分变体总闸）。
@@ -536,6 +817,19 @@ impl GrammarModel {
             .unwrap_or(0)
     }
 
+    /// 量词选择表计数（命名空间键，见 [`colloc_key_ns`]）：`prev` 是量词本身
+    /// （一件/两件 归一后的「件」），`curr` 是其后名词；0 = 无证据。
+    /// 空参数防御返回 0；命名空间已保证 prev/curr 不会撞键，无需 prev==curr 守卫。
+    pub(crate) fn colloc_count_ns(&self, ns: &str, prev: &str, curr: &str) -> u32 {
+        if ns.is_empty() || prev.is_empty() || curr.is_empty() {
+            return 0;
+        }
+        self.colloc
+            .get(&colloc_key_ns(ns, prev, curr))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// 整条路径的相邻搭配总分。
     pub(crate) fn path_colloc_score(&self, words: &[String]) -> u32 {
         let mut sum = 0u32;
@@ -550,10 +844,18 @@ impl GrammarModel {
     }
 
     /// 测试构造入口：向紧凑词性表 upsert 一行（生产数据始终来自 `x1dict_pos`）。
+    /// 主导词性以 vn 开头的词同时打上名动词标记（与生产装载同口径）。
     #[cfg(test)]
     fn insert_pos(&mut self, word: &str, mask: u16, dominant: &str) {
         let coarse = class_id(coarse_class(dominant));
         self.pos.upsert(word, mask, coarse);
+        self.pos.set_nominal(word, dominant.starts_with("vn"));
+    }
+
+    /// 测试专用：清空词级 的/地/得 表（模拟老库 / `X1_DE_CTX=0` 的回退态）。
+    #[cfg(test)]
+    pub(crate) fn clear_de_ctx_for_test(&mut self) {
+        self.de_ctx.clear();
     }
 
     #[cfg(test)]
@@ -634,6 +936,14 @@ impl GrammarModel {
     }
 
     /// 粗类转移 PMI：`log2(P(b|a)/P(b))`（加 0.1 平滑）。
+    ///
+    /// **已知缺陷（实测，未修）**：「其他」类（语气词 吧/吗/啦、区别词
+    /// 德、后缀 们、词性表未收录的词）不在转移表里，`b` 的分母平滑后趋近 0，
+    /// 零观测的转移算出 `log2(总数/出度)` ≈ +1.6..+4.7 比特的强关联——
+    /// 「怪不好意思de」里 德 比的 多拿 5 分转移分。直接钳到 ≤0 在 6653 句上
+    /// 净 +29（修 49 坏 20），但会弄坏依赖这笔分的日常读法（几点→机电、
+    /// 一起→一期、成功啦→成功拉）：它事实上在充当「语气词跟在谓词/数量词后」
+    /// 的隐式先验。正确修法是把语气词与 OOV 回退作为一等类纳入转移表。
     fn pos_pmi(&self, a: &str, b: &str) -> f64 {
         let cab = self.pos_trans.get(&(a, b)).copied().unwrap_or(0) as f64;
         let ta = self.pos_prev_totals.get(a).copied().unwrap_or(0) as f64;
@@ -646,6 +956,21 @@ impl GrammarModel {
         let p_ba = (cab + 0.1) / (ta + 0.1 * k);
         let p_b = (tb + 0.1) / (total + 0.1 * k);
         (p_ba / p_b).log2()
+    }
+
+    /// 单字动词判定（量词选择表裸量词框架守卫用）：`w` 是词库里
+    /// 主导粗类为动词的单字（买瓶水/喝杯茶 的 买/喝）。词性未知/OOV/空模型
+    /// 返回 false（保守不算）——刻意不走 `classes_for` 的 OOV 回退：回退按
+    /// 末字/首字猜词性，守卫只要确定证据。返回栈上 bool，零分配。
+    pub(crate) fn is_mono_verb(&self, w: &str) -> bool {
+        w.chars().count() == 1 && self.pos.coarse(w) == Some("v")
+    }
+
+    /// 词的主导粗类的 crate 内访问入口（句末语气词类表用）：已知词
+    /// 取 dominant 粗类，OOV 走 `classes_for` 的首类回退（末字/首字词性或构词
+    /// 后缀）。与 `pattern_count` 诊断同一判定，「类」的口径不另起一套。
+    pub(crate) fn word_class(&self, word: &str) -> Option<&'static str> {
+        self.dominant_class(word)
     }
 
     /// 词的主导粗类（已知词用 dominant，OOV 用回退的第一类）。
@@ -986,9 +1311,13 @@ impl GrammarModel {
 
     /// 2 字词末字 的/地/得 变体（干的 → 干得）。
     ///
-    /// DP 常把「干的」当一个词，单字层的 `di_variant_index` 覆盖不到词内
-    /// 末字；用词首字（句首时）作前词上下文，按 `func_ctx` lift 选末字。
-    /// 只在增益 ≥4 时生成，避免把正确的「的」改坏。
+    /// DP 常把「干的」当一个词，单字层的变体覆盖不到词内末字；用词头
+    /// （干的：干）+ 后词作上下文，比较三个读法。
+    ///
+    /// 两套模型：词级模型可用时按 (词头, 后词) 的词专属证据比较，
+    /// 增益 ≥ `DE_VARIANT_MARGIN` 才生成，**返回的 bonus 恒 0**——原始路径与
+    /// 变体都经 `path_delta` 拿到各自的槽位分，对称比较。老库走
+    /// `func_ctx` lift（增益 ≥4，并把增益作为 bonus 叠给变体），行为不变。
     pub(crate) fn de_word_variant(
         &self,
         word: &str,
@@ -1006,6 +1335,24 @@ impl GrammarModel {
         let last_str = last.to_string();
         if !matches!(last, '的' | '地' | '得') {
             return None;
+        }
+        if self.has_de_ctx() {
+            let head: String = chars[..chars.len() - 1].iter().collect();
+            let cur = self.de_word_score(&last_str, &head, next).unwrap_or(0);
+            let mut best: Option<(String, i32)> = None;
+            for alt in ["的", "地", "得"] {
+                if alt == last_str {
+                    continue;
+                }
+                if let Some(s) = self.de_word_score(alt, &head, next) {
+                    if s - cur >= DE_VARIANT_MARGIN
+                        && best.as_ref().is_none_or(|(_, bd)| s - cur > *bd)
+                    {
+                        best = Some((format!("{head}{alt}"), 0));
+                    }
+                }
+            }
+            return best;
         }
         // 句首没有前词时，用该词首字作粗类上下文（干的：干/v + 漂亮/a）。
         let ctx_prev = if prev == "<s>" {
@@ -1074,9 +1421,159 @@ impl GrammarModel {
         ((lift.log2() * 4.0).round() as i32).clamp(-12, 12)
     }
 
+    /// 词级 的/地/得 模型是否可用（`x1de_ctx` 非空）。不可用时槽位打分与变体
+    /// 都走 `func_ctx` lift 路径，老库行为不变。
+    pub(crate) fn has_de_ctx(&self) -> bool {
+        !self.de_ctx.is_empty()
+    }
+
+    /// 测试/诊断：词级 的/地/得 表的行数（种子装载守护用）。
+    #[cfg(test)]
+    pub(crate) fn de_ctx_len(&self) -> usize {
+        self.de_ctx.len()
+    }
+
+    /// 的/地/得 槽用的词类 `(按名词口径, 原粗类)`：名动词的名词口径是 n、
+    /// 原粗类是 v；其余词两者相同。OOV 走 `classes_for` 的首类回退
+    /// （末字/首字词性或构词后缀）；无类返回 None。
+    fn de_classes(&self, word: &str) -> Option<(&'static str, &'static str)> {
+        if let Some(i) = self.pos.index(word) {
+            let entry = self.pos.entries[i];
+            let plain = coarse_name(entry.coarse);
+            return Some((if entry.nominal { "n" } else { plain }, plain));
+        }
+        self.classes_for(word).next().map(|c| (c, c))
+    }
+
+    /// 词级回退查表：L3 → L2 → L1 → L0，取第一个计数 ≥ 下限的行；都没有 = 无证据。
+    fn de_ctx_counts(&self, prev: &str, next: &str) -> Option<FuncCounts> {
+        let (prev_noun, _) = self.de_classes(prev)?;
+        let (next_noun, next_plain) = self.de_classes(next)?;
+        let keys = [
+            de_ctx_key(DE_CTX_L3, prev, next),
+            de_ctx_key(DE_CTX_L2, prev, next_plain),
+            de_ctx_key(DE_CTX_L1, prev_noun, next),
+            de_ctx_key(DE_CTX_L0, prev_noun, next_noun),
+        ];
+        for key in &keys {
+            if let Some(c) = self.de_ctx.get(key) {
+                if c.total() >= DE_CTX_MIN_COUNT {
+                    return Some(*c);
+                }
+            }
+        }
+        None
+    }
+
+    /// 的/地/得 槽打分：`func` 在 `(prev, next)` 语境下相对「的」的
+    /// **后验比**，log2×4，钳 ±12。
+    ///
+    /// 与 lift（`delta_for`）的区别：lift 除掉了先验，稀有的 地/得 只要
+    /// 相对自身基线常见就拿满分——「新的挑战」因此判 地。这里直接比条件概率：
+    /// 该语境下 的 占 99% 时 地 就是 −12。表只收录能把默认翻成 地/得 的行
+    /// （构建脚本做了行为保持裁剪），所以查到的行必然偏离 的；查不到 = 无证据。
+    /// 词内末字 的/地/得 的上下文查表：只用 **L3 / L2 两层**（词头, 后词 /
+    /// 后类），不回退到词性层。
+    ///
+    /// 为什么不做词性泛化：「觉得/记得/懂得/显得/值得」的 得 是词的一部分、
+    /// 不是槽位；按词性层（动 + 形 → 得）泛化会把它们当槽位处理。只认「这个词
+    /// 头 + 后面这个词」的专属证据，没有证据就原样保留。
+    fn de_word_counts(&self, head: &str, next: &str) -> Option<FuncCounts> {
+        let next_plain = self.de_classes(next)?.1;
+        let keys = [
+            de_ctx_key(DE_CTX_L3, head, next),
+            de_ctx_key(DE_CTX_L2, head, next_plain),
+        ];
+        for key in &keys {
+            if let Some(c) = self.de_ctx.get(key) {
+                if c.total() >= DE_CTX_MIN_COUNT {
+                    return Some(*c);
+                }
+            }
+        }
+        None
+    }
+
+    fn de_ratio(&self, func: &str, c: FuncCounts) -> Option<i32> {
+        let total = c.total() as f64 + 1.5;
+        let share = |n: u32| (n as f64 + 0.5) / total;
+        let n = match func {
+            "的" => c.de,
+            "地" => c.di,
+            "得" => c.de2,
+            _ => return None,
+        };
+        let ratio = share(n) / share(c.de);
+        Some(((ratio.log2() * 4.0).round() as i32).clamp(-12, 12))
+    }
+
+    fn de_slot_score(&self, func: &str, prev: &str, next: &str) -> Option<i32> {
+        let c = self.de_ctx_counts(prev, next)?;
+        self.de_ratio(func, c)
+    }
+
+    /// 词内末字 的/地/得 的槽位分：`head` 是该字之前的词头（新的 → 新），
+    /// `next` 是紧随其后的词（没有则无证据）。
+    fn de_word_score(&self, func: &str, head: &str, next: &str) -> Option<i32> {
+        let c = self.de_word_counts(head, next)?;
+        self.de_ratio(func, c)
+    }
+
+    /// 的/地/得 槽的变体位：路径里每个句中单字 的/地/得，若另一读法比现有读法
+    /// 高出至少 [`DE_VARIANT_MARGIN`] 分，返回 `(下标, 应改成的字)`（每个下标
+    /// 至多一个，取分最高的读法）。
+    ///
+    /// 为什么需要变体：「得/地」词频远低于「的」，带它们的路径常在 DP 的 N-best
+    /// 里被无关位置的近重复挤掉（利息滚得快 → 池里只有 滚的快），语法模型根本
+    /// 没机会比较。变体从存活路径派生、继承同一路径分，三个读法在同一把尺下
+    /// 比较——裁决不取决于谁活过了剪枝。
+    ///
+    /// 词级模型不可用时退回 `di_variant_index`（只做 的→地），老库不变。
+    pub(crate) fn de_variant_list(&self, words: &[String]) -> Vec<(usize, &'static str)> {
+        if !self.has_de_ctx() {
+            return self
+                .di_variant_index(words)
+                .map(|i| vec![(i, "地")])
+                .unwrap_or_default();
+        }
+        let mut out: Vec<(usize, &'static str)> = Vec::new();
+        if words.len() < 3 {
+            return out;
+        }
+        for i in 1..words.len() - 1 {
+            let cur = words[i].as_str();
+            if !matches!(cur, "的" | "地" | "得") {
+                continue;
+            }
+            let (prev, next) = (words[i - 1].as_str(), words[i + 1].as_str());
+            let cur_score = self.de_slot_score(cur, prev, next).unwrap_or(0);
+            let mut best: Option<(i32, &'static str)> = None;
+            for alt in ["的", "地", "得"] {
+                if alt == cur {
+                    continue;
+                }
+                if let Some(s) = self.de_slot_score(alt, prev, next) {
+                    if s - cur_score >= DE_VARIANT_MARGIN && best.is_none_or(|(b, _)| s > b) {
+                        best = Some((s, alt));
+                    }
+                }
+            }
+            if let Some((_, alt)) = best {
+                out.push((i, alt));
+            }
+        }
+        out
+    }
+
     /// 整条路径上单字 的/地/得 的累计语法增量。
     pub(crate) fn path_delta(&self, words: &[String]) -> i32 {
-        if !self.is_active() || words.len() < 3 {
+        if !self.is_active() {
+            return 0;
+        }
+        if self.has_de_ctx() {
+            return self.path_delta_de_ctx(words);
+        }
+        if words.len() < 3 {
             return 0;
         }
         let mut sum = 0i32;
@@ -1087,6 +1584,36 @@ impl GrammarModel {
             }
             if let Some(c) = self.de_choice(&words[i - 1], &words[i + 1]) {
                 sum += self.delta_for(w, &c);
+            }
+        }
+        sum.clamp(-24, 24)
+    }
+
+    /// 词级模型的路径分：句中单字 的/地/得 按 (前词, 后词) 四层回退；
+    /// 词内末字 的/地/得（新的/干得）按 (词头, 后词) 的词专属证据。两处的
+    /// **原始读法与变体走同一个函数**——变体替换后重算路径分，不另加 bonus。
+    /// 无证据（None）不加分，交给 LM 的 unigram 先验。
+    fn path_delta_de_ctx(&self, words: &[String]) -> i32 {
+        let mut sum = 0i32;
+        for i in 0..words.len() {
+            let w = words[i].as_str();
+            let has_next = i + 1 < words.len();
+            if w.chars().count() == 1 {
+                if i > 0 && has_next && matches!(w, "的" | "地" | "得") {
+                    if let Some(s) = self.de_slot_score(w, &words[i - 1], &words[i + 1]) {
+                        sum += s;
+                    }
+                }
+                continue;
+            }
+            let Some((idx, _)) = w.char_indices().next_back() else {
+                continue;
+            };
+            let last = &w[idx..];
+            if has_next && matches!(last, "的" | "地" | "得") {
+                if let Some(s) = self.de_word_score(last, &w[..idx], &words[i + 1]) {
+                    sum += s;
+                }
             }
         }
         sum.clamp(-24, 24)
@@ -1220,7 +1747,7 @@ impl crate::engine::Engine {
         let strong_context = !self.context.is_empty()
             || words
                 .windows(2)
-                .any(|w| self.freq.word_bigram_count(&w[0], &w[1]) >= 3);
+                .any(|w| self.pair_evidence(&w[0], &w[1]) >= 3);
         // 强上下文（上文栈/路径强词对）时完全让位：正分融合实验中 raw/4
         // 仍会翻转 moxingdafen/womendetongshi 长程语境。
         if strong_context {
@@ -1299,6 +1826,38 @@ impl crate::engine::Engine {
         }
     }
 
+    /// 路径内相邻词对的搭配证据（让位与模板证据门共用），**de 音节的单字读法
+    /// 共享**：词对一侧是单字 的/地/得/德 之一时，取四种读法里的最大计数。
+    ///
+    /// 为什么：让位规则是「有强搭配证据的路径不再拿语法加分」。两条路径
+    /// 只差一个 de 字时（新|的|活动 vs 新|地|活动），搭配证据总在正确拼写那侧
+    /// （语料是规范文本），于是**正确读法让位、错读法白拿微型分**——有证据的
+    /// 反而吃亏，6 分左右足以翻掉 LM 的倾向。「德」是这个音节唯一常见的非助词
+    /// 单字读法，一并纳入：否则 的/地/得 都让位时它会独享加分
+    /// （怪不好意思的 → 怪不好意思德）。证据按音节合并后四个读法的让位状态
+    /// 一致，裁决交回 的/地/得 槽模型与 LM（加分在竞争路径之间必须相等）。
+    ///
+    /// 只在词级槽位模型可用时生效（`has_de_ctx`）；老库保持原判定。
+    fn pair_evidence(&self, a: &str, b: &str) -> u32 {
+        const DE_READINGS: [&str; 4] = ["的", "地", "得", "德"];
+        let direct = self.freq.word_bigram_count(a, b);
+        if !self.grammar.has_de_ctx() {
+            return direct;
+        }
+        let is_de = |w: &str| w.chars().count() == 1 && DE_READINGS.contains(&w);
+        let (left, right) = (is_de(a), is_de(b));
+        if !left && !right {
+            return direct;
+        }
+        DE_READINGS.iter().fold(direct, |best, &f| {
+            if left {
+                best.max(self.freq.word_bigram_count(f, b))
+            } else {
+                best.max(self.freq.word_bigram_count(a, f))
+            }
+        })
+    }
+
     /// 绿词语法模板分（上下文让位版）：路径内部已有强词对证据
     ///（用户 bigram ≥3）时只保留 1/4 权重，避免局部句法模板压过
     /// 长程/右文证据。只排序，不生成文本。
@@ -1321,7 +1880,7 @@ impl crate::engine::Engine {
         }
         let best_link = words
             .windows(2)
-            .map(|w| self.freq.word_bigram_count(&w[0], &w[1]))
+            .map(|w| self.pair_evidence(&w[0], &w[1]))
             .max()
             .unwrap_or(0);
         let has_context = !self.context.is_empty();
@@ -1801,5 +2360,129 @@ mod pattern_evidence_tests {
             gated * 4 <= legacy,
             "零关联碎拼模板分应被压制：legacy={legacy} gated={gated}"
         );
+    }
+}
+
+// 的/地/得 槽模型的单元测试放子模块（本文件已超 1000 行）。
+#[cfg(test)]
+mod tests_de_ctx;
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::*;
+    use crate::storage::Storage;
+
+    /// 内存库：插规则与词性，再走真实 GrammarModel::load。
+    fn model_with(rules: &str, sets: &str) -> GrammarModel {
+        let storage = Storage::open_memory().expect("open memory");
+        storage.ensure_grammar_tables().expect("ensure");
+        {
+            let conn = storage.conn();
+            for line in rules.lines().filter(|l| !l.trim().is_empty()) {
+                let c: Vec<&str> = line.split('\t').collect();
+                conn.execute(
+                    "INSERT INTO x1pattern(name, seq, comp, bonus, enabled) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        c[0],
+                        c[1],
+                        c[2].parse::<i32>().unwrap(),
+                        c[3].parse::<i32>().unwrap(),
+                        c[4].parse::<i32>().unwrap()
+                    ],
+                )
+                .unwrap();
+            }
+            for line in sets.lines().filter(|l| !l.trim().is_empty()) {
+                let c: Vec<&str> = line.split('\t').collect();
+                for w in c[1].split_whitespace() {
+                    conn.execute(
+                        "INSERT INTO x1pattern_set(set_name, word) VALUES (?1, ?2)",
+                        rusqlite::params![c[0], w],
+                    )
+                    .unwrap();
+                }
+            }
+            for (w, mask) in [
+                ("吃", 2u16),
+                ("发现", 2),
+                ("好", 4),
+                ("吗", 1024),
+                ("一", 32),
+                ("个", 32),
+                ("把", 256),
+                ("我", 16),
+                ("认真", 4),
+                ("就", 8),
+            ] {
+                conn.execute(
+                    "DELETE FROM x1dict_pos WHERE word = ?1",
+                    rusqlite::params![w],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO x1dict_pos(word, pos_mask, pos_dominant, pos_counts, source) \
+                     VALUES (?1, ?2, 'x', '', 'test')",
+                    rusqlite::params![w, mask],
+                )
+                .unwrap();
+            }
+        }
+        GrammarModel::load(&storage).expect("load")
+    }
+
+    #[test]
+    fn test_pattern_matches_anchor_and_class() {
+        let m = model_with("r1\t一 | {v,a} | 就\t7\t3\t1\n", "");
+        assert_eq!(
+            m.pattern_adjust(Some("一"), Some("吃"), "就"),
+            Some(7 * 3 + 3),
+            "三个单字：comp×3 + bonus"
+        );
+        // 槽位不满足：吗 是助词，不是 v/a
+        assert_eq!(m.pattern_adjust(Some("一"), Some("吗"), "就"), None);
+        // 句首缺上文时不命中
+        assert_eq!(m.pattern_adjust(None, Some("一"), "就"), None);
+    }
+
+    #[test]
+    fn test_pattern_counts_only_matched_words() {
+        let m = model_with("r1\t一 | {v,a} | 就\t7\t3\t1\n", "");
+        assert_eq!(
+            m.pattern_adjust(Some("一"), Some("发现"), "就"),
+            Some(7 * 2 + 3)
+        );
+    }
+
+    #[test]
+    fn test_pattern_set_slot_and_two_element_rule() {
+        let m = model_with(
+            "r2\t{#numeral} | {#classifier}\t3\t2\t1\n",
+            "numeral\t一 二\nclassifier\t个 条\n",
+        );
+        assert_eq!(m.pattern_adjust(None, Some("一"), "个"), Some(3 * 2 + 2));
+        assert_eq!(
+            m.pattern_adjust(None, Some("三"), "个"),
+            None,
+            "三 不在词表"
+        );
+    }
+
+    #[test]
+    fn test_pattern_disabled_and_invalid_rules_are_dropped() {
+        let m = model_with("r1\t一 | {v,a} | 就\t7\t3\t0\n", "");
+        assert_eq!(m.pattern_rule_count(), 0, "enabled=0 的规则不装载");
+        let m = model_with("bad\t{#nosuch} | 就\t7\t0\t1\n", "");
+        assert_eq!(
+            m.pattern_rule_count(),
+            0,
+            "引用未定义词表的规则整条丢弃，不 panic"
+        );
+    }
+
+    #[test]
+    fn test_pattern_requires_real_pos() {
+        // 「走」没有词性行：类槽不命中（不用末字/首字回退推断）
+        let m = model_with("r1\t一 | {v,a} | 就\t7\t3\t1\n", "");
+        assert_eq!(m.pattern_adjust(Some("一"), Some("走"), "就"), None);
     }
 }

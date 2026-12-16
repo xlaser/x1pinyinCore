@@ -91,6 +91,154 @@ pub(crate) const COLLOCATION_TOTAL_FLOOR: u64 = 64;
 /// 数学性质：count=0 零影响；count=1 → 0.25（温和，单次误选不瞬间翻转
 /// 排序）；K=3 次过半；9 次 0.75；饱和逼近 1 但保留种子强统计的保底
 ///（P_seed 高时不被拉低）。K=3 偏小是刻意取值——用户词库词频
+/// 数量词前缀识别集（量词选择表 prev 侧类归一）。
+///
+/// 数词（一二两三四五六七八九十百千万亿几半）、序数（第）、指示/疑问
+/// （这那哪每）、约量（数多整各）——这些字后面的单个量词对名词的选择规律
+/// 与前缀无关：一件/两件/这件/几件/每件 后面接的都是同一批名词
+/// （衣服/礼物/行李）。本集合只管识别候选形态（`clsel_key`）。
+const CLSEL_PREFIX: &str = "一二两三四五六七八九十百千万亿几每这那哪半第整各数多";
+
+/// 数量词前缀最长字数（「两百三十四件」这类 4 字以上前缀不归一，罕见且无证据可查）。
+const CLSEL_PREFIX_MAX_CHARS: usize = 3;
+
+/// 量词选择表在 `x1colloc` 里的键命名空间。
+///
+/// 表里的行以 `"clsel:" + 量词` 作 prev 入库（`clsel:件`），与真实词的键空间
+/// 隔离：口语动宾通道（prev 是真词）与 `split_variant` 查不到它，只有
+/// `clsel_key` 的归一查询经 [`crate::grammar::GrammarModel::colloc_count_ns`]
+/// 命中。收益：`X1_CLSEL=0` 即**完全关断**（数据不会从别的通道漏出来），
+/// 整表 `LIKE 'clsel%'` 可识别、可回滚。入库侧同前缀由构建脚本保证
+///（两侧一致性由守护测试钉死）。
+pub(crate) const CLSEL_NS: &str = "clsel:";
+
+/// prev → 量词键（量词选择表的 prev 侧类归一）。
+///
+/// 返回 `prev` 里的量词切片，供 `colloc_count_ns` 拼命名空间键：
+/// - **数量词**「前缀 1–3 字 + 单个非前缀字」（一件/两件/这件/第一个/各种）
+///   → 末字（量词本身）：一件/两件/这件 共享「件」一份证据；
+/// - **裸单字且非前缀字**（DP 把 一|件|衣服 逐字切分时的「件」）→ 该字本身
+///   （是否真是量词由调用方的框架守卫裁定：前一段须为数量词成分或单字动词，
+///   见 `Engine::classifier_evidence`——「停车|位|吗」的「位」不是量词）；
+/// - 其余 `None`：空串；末字/裸字是前缀字（「一」「这」「一二」「三百」——
+///   数词、指示词本身不是量词）；非前缀开头（「意见」）；前缀超长。
+///
+/// 识别只看形态、不查量词表：「一直」会返回 `Some("直")`，但「直」在表里
+/// 没有行 → 0 证据——是否真量词由 `x1colloc` 有无 `clsel:X` 的行决定。
+/// 返回值借用 `prev`，零堆分配（热路径：每个 DP 转移一次）。
+pub(crate) fn clsel_key(prev: &str) -> Option<&str> {
+    let (last_start, _) = prev.char_indices().next_back()?;
+    let key = &prev[last_start..];
+    if CLSEL_PREFIX.contains(key.chars().next()?) {
+        return None; // 前缀字本身不是量词
+    }
+    if last_start == 0 {
+        return Some(key); // 裸单字：非前缀字即候选量词（表里无行即 0 证据）
+    }
+    let prefix = &prev[..last_start];
+    if prefix.chars().count() > CLSEL_PREFIX_MAX_CHARS
+        || !prefix.chars().all(|c| CLSEL_PREFIX.contains(c))
+    {
+        return None;
+    }
+    Some(key)
+}
+
+/// `w` 是否为纯数量词成分（1–3 个数词/指示/疑问字：一/两/这/二十/三百）。
+///
+/// 裸量词证据的框架守卫用（见 `Engine::classifier_evidence`）：
+/// 「数量字 + 量词」连用时，中间那个裸字才确实是量词。
+pub(crate) fn clsel_quantity_prefix(w: &str) -> bool {
+    let n = w.chars().count();
+    (1..=CLSEL_PREFIX_MAX_CHARS).contains(&n) && w.chars().all(|c| CLSEL_PREFIX.contains(c))
+}
+
+/// 量词→名词选择表 DP 先验生产默认开关。
+///
+/// 冷启动门禁全正后默认开（种子副本三臂实测）：日常数量名探针 57.0%→81.6%
+/// （158 条，修 39 坏 0）；6653 句评测修 16——其中 4 例（大哥问好 / 每个声明
+/// 都值得尊重 / 这个共识问题 / 这片内容）两读法都成立、属合理歧义，按口径
+/// **不计回归**，真错修复 12、真错新增 0；冷启动桶 1238→1245。原 500 句
+/// 348→351（+3，逐例零回退），G1 同音绿词与同音歧义集和基线相同；
+/// 关开关与无数据两臂 320 条探针输出逐字等于基线。`X1_CLSEL=0` 逃生口——表以
+/// `clsel:` 命名空间入库，关掉即完全关断（口语动宾通道查不到这些行），与
+/// `X1_ORAL_VO` 互不影响。构造期读一次进 Cell，热路径零 env 读
+/// （grammar_micro 同 idiom）。
+pub(crate) fn clsel_default_enabled() -> bool {
+    !std::env::var("X1_CLSEL").map(|v| v == "0").unwrap_or(false)
+}
+
+/// 句末语气词槽在 `x1colloc` 里的键命名空间。
+///
+/// 行形态 (prev=`"sfp:"` + 前词粗类, curr=语气词, count=口语语料里该粗类的词
+/// 以该语气词收尾的话轮数)。与 `clsel:` 同款隔离：真词键通道（口语动宾、
+/// `split_variant`）查不到它，只有位置门控的
+/// [`Engine::final_slot_bonus`](Self::final_slot_bonus) 经 `colloc_count_ns`
+/// 命中——`X1_SFP=0` 即完全关断，整表 `LIKE 'sfp:%'` 可识别、可回滚。
+/// 入库侧由构建脚本保证（两侧一致性由守护测试钉死）。
+///
+/// 表只表达「某粗类的词后面，某字能不能作为句末语气词收尾」（成句资格），
+/// **不表达强弱**——计数只用于「有无」与「该粗类观测是否充分」两个判断。
+pub(crate) const SFP_NS: &str = "sfp:";
+
+/// 句末语气词白名单（与构建脚本的 PARTICLES 逐字同序，守护
+/// 测试钉死）。排除 了/的/着/过（体貌/结构助词，另案）与 嘞/喽/哩（与
+/// 累/楼/里 强竞争的方言字）。
+pub(crate) const SFP_PARTICLES: [&str; 10] =
+    ["吧", "呢", "啊", "呀", "啦", "嘛", "哦", "呗", "哈", "吗"];
+
+/// `c` 是否句末语气词白名单成员。
+pub(crate) fn is_sfp_particle(c: char) -> bool {
+    SFP_PARTICLES.iter().any(|p| p.chars().eq([c]))
+}
+
+/// 粗类「在句末语气词上观测充分」的门槛：该粗类全部语气词格的计数和。
+/// 缺格只在观测充分的粗类上才算否决（动词后从不以 呗 收尾是真规律）；
+/// 观测不足的粗类（副词/方位词/连词/时间词，表里只有零星几格）缺格按
+/// 语料覆盖缺口处理、不否决——否则「再说(c)啦」「等下(f)哈」会被无格否决，
+/// 证据落到对手前驱上（实测回归：在说啦 / 登遐哈）。
+pub(crate) const SFP_ATTESTED_MIN: u32 = 100;
+
+/// 数字/数位字（句末语气词加分的数字否决用）：锚词全是数字字时，末音节的
+/// 同音数字字按数字续读——「六十八」不读「六十吧」（实测回归）。
+const NUMERAL_CHARS: &str = "〇零一二两三四五六七八九十百千万亿几";
+
+/// 句末语气词加分的分值（DP 段分，加性、全表一个值）。
+///
+/// 量级：末音节的同音字之间只按 unigram 先验拉开 0–6 分（最大一对 被 7710 vs
+/// 呗 700 约 6 分；拉 4100 vs 啦 1500 约 2.6 分），10 分足以让成立的语气词收尾
+/// 胜出。剂量扫描（种子副本 6653 句，四道守卫齐全）：8 → 修 39 坏 0；
+/// **10 → 修 40 坏 0**；12/14/16 → 修 39–41 坏 0，不再增长——取平台起点。
+pub(crate) const SFP_BONUS: i32 = 10;
+
+/// 句末语气词槽加分生产默认开关。
+///
+/// `X1_SFP=0` 逃生口。构造期读一次进 Cell，热路径零 env 读（同 idiom）。
+pub(crate) fn sfp_default_enabled() -> bool {
+    !std::env::var("X1_SFP").map(|v| v == "0").unwrap_or(false)
+}
+
+/// 口语动词-宾语搭配伪 count。
+///
+/// 与 collocation_freq 伪 count **同公式**：clamp(round(log2(c)/2), 1, 8)。
+/// 口语共现计数（2..115）映射到伪 1..3——比 collocation（词频可达伪 8）
+/// 剂量更小：词汇证据是稀疏定向补充，不是无差别撬平衡的语法先验
+/// （POS backoff 失败的教训）。count=0 防御返回 1（调用方保证 >0）。
+pub(crate) fn oral_vo_pseudo_count(count: u32) -> u64 {
+    (((count as f64).log2().max(0.0) / 2.0).round() as u64).clamp(1, 8)
+}
+
+/// 口语动词-宾语 DP 先验生产默认开关。
+///
+/// 对照实测全正后默认开（pristine 347→348、G1 180→183、负 18→17，案例级零回归）。
+/// `X1_ORAL_VO=0` 逃生口。与 X1_GRAMMAR_MICRO 同 idiom：构造期读一次进
+/// Cell，热路径零 env 读。
+pub(crate) fn oral_vo_default_enabled() -> bool {
+    !std::env::var("X1_ORAL_VO")
+        .map(|v| v == "0")
+        .unwrap_or(false)
+}
+
 /// 虽不高但都是真人打的，具备高价值，话语权爬升要快。
 pub(crate) const USER_EVIDENCE_K: f64 = 3.0;
 
@@ -137,7 +285,33 @@ impl crate::engine::Engine {
                                     (((f as f64).log2().max(0.0) / 2.0).round() as u64).clamp(1, 8);
                                 pseudo as f64 / COLLOCATION_TOTAL_FLOOR as f64
                             }
-                            None => 0.0,
+                            None => {
+                                // 第三级回退：x1colloc 口语共现伪 count 小剂量。只给有
+                                // 搭配实据的 miss 补词汇证据（稀疏、定向），区别于
+                                // 已证失败的 POS 无差别语法先验。两类证据各自开关、
+                                // 键空间隔离：
+                                // ① 口语动词-宾语（prev 是真词）：X1_ORAL_VO=0；
+                                // ② 量词→名词选择表：prev 经 clsel_key
+                                //    归一到量词后查 `clsel:件` 命名空间行（裸量词
+                                //    另有框架守卫，见 classifier_evidence）：X1_CLSEL=0
+                                //    完全关断。
+                                let oral = if self.oral_vo_enabled.get() {
+                                    self.grammar.colloc_count(p1word, text)
+                                } else {
+                                    0
+                                };
+                                let clsel = if self.clsel_enabled.get() {
+                                    self.classifier_evidence(prev2, p1word, text)
+                                } else {
+                                    0
+                                };
+                                let c = oral.max(clsel);
+                                if c > 0 {
+                                    oral_vo_pseudo_count(c) as f64 / COLLOCATION_TOTAL_FLOOR as f64
+                                } else {
+                                    0.0
+                                }
+                            }
                         }
                     }
                 };
@@ -175,6 +349,144 @@ impl crate::engine::Engine {
         };
 
         map_lm_score(interpolated_logp(p1, p2, p3))
+    }
+
+    /// 口语动词-宾语 DP 先验开关。生产默认由构造期
+    /// `oral_vo_default_enabled()`（X1_ORAL_VO）决定；本入口供诊断/测试
+    /// （与 set_grammar_micro_enabled 同 idiom）。
+    pub fn set_oral_vo_enabled(&self, on: bool) {
+        self.oral_vo_enabled.set(on);
+    }
+
+    /// 口语动词-宾语 DP 先验当前是否启用（诊断展示）。
+    pub fn oral_vo_enabled(&self) -> bool {
+        self.oral_vo_enabled.get()
+    }
+
+    /// 切换量词→名词选择表 DP 先验（诊断/测试；生产默认由构造期
+    /// `clsel_default_enabled()` 即 `X1_CLSEL` 决定）。
+    pub fn set_clsel_enabled(&self, on: bool) {
+        self.clsel_enabled.set(on);
+    }
+
+    /// 量词→名词选择表 DP 先验当前是否启用（诊断展示）。
+    pub fn clsel_enabled(&self) -> bool {
+        self.clsel_enabled.get()
+    }
+
+    /// 量词选择表证据计数：prev 侧类归一 + 裸量词框架守卫。
+    ///
+    /// - **数量词 prev**（一件/两件/这件）：`clsel_key` 归一到量词后查
+    ///   `clsel:` 命名空间行，不看 prev2。
+    /// - **裸单字 prev**（DP 把 一|件|衣服 逐字切分）：只在两种框架里才算量词
+    ///   ——① prev2 是数量词成分（一/两/这/二十：「数量字 + 量词」）；
+    ///   ② prev2 是单字动词（买瓶水/喝杯茶/见个面：口语省「一」的 V+量+N，
+    ///   汉语里要求单音节动词）。守卫来自实测回归：`停车|位|吗` 的「位」是
+    ///   名词残片、`分享|只|腿` 的「只」是副词——裸字本身分不清词性，前一段
+    ///   是不是数量字或单音节动词才是判据。
+    ///
+    /// 返回 x1colloc 计数（0 = 无证据，调用方不补分）。prev2 = None（ctx
+    /// 只有一词）时裸量词恒无证据。
+    pub(crate) fn classifier_evidence(&self, prev2: Option<&str>, prev1: &str, text: &str) -> u32 {
+        let Some(cl) = clsel_key(prev1) else {
+            return 0;
+        };
+        if prev1.chars().count() == 1 {
+            let framed = match prev2 {
+                Some(p2) => clsel_quantity_prefix(p2) || self.grammar.is_mono_verb(p2),
+                None => false,
+            };
+            if !framed {
+                return 0;
+            }
+        }
+        self.grammar.colloc_count_ns(CLSEL_NS, cl, text)
+    }
+
+    /// 切换句末语气词槽加分（诊断/测试；生产默认由构造期
+    /// `sfp_default_enabled()` 即 `X1_SFP` 决定）。
+    pub fn set_sfp_enabled(&self, on: bool) {
+        self.sfp_enabled.set(on);
+    }
+
+    /// 句末语气词槽加分当前是否启用（诊断展示）。
+    pub fn sfp_enabled(&self) -> bool {
+        self.sfp_enabled.get()
+    }
+
+    /// 句末语气词加分：`particle` 是末音节的单字读法，返回它
+    /// 作为句末语气词是否成立的恒定加分（0 = 不加）。
+    ///
+    /// 位置门控在调用方（sentence.rs：全拼 + 无悬尾 + 段覆盖末尾；末位段边
+    /// 全部入图后对 `best[n]` 统一施加，另有一道节点级**吸收守卫**——加分前的
+    /// 最优路径以多字段收尾且末字不是语气词时不给任何人加分）。本函数的判据
+    /// 全部挂在**锚词** `anchor`（语气词紧前面的那个词）上——单字段收尾取该
+    /// 位置上**前缀分最高路径的末词**（词级证据自己选出的前驱），以语气词收尾
+    /// 的多字段取段内语气词之前的部分（了吗 → 了），不看逐条前驱：
+    /// - **类表**：锚词主导粗类 → 语气词 有 `sfp:` 行 → 成立；无行时，只有该
+    ///   粗类在句末语气词上观测充分（全部语气词格计数和 ≥ `SFP_ATTESTED_MIN`）
+    ///   才算否决，观测不足的粗类按覆盖缺口放行（见该常量注释）；
+    /// - **对手守卫**：`rivals` 是末音节的**其余**单字读法（不含语气词自己），
+    ///   其中任何一个与锚词之间有词级实据——成词库词（我爸/吃辣）或种子
+    ///   bigram（小马|妈）→ 这个位置有词汇证据，不加分。语气词自己与锚词
+    ///   成词（了吗/着呢/好嘛）是收尾成立的另一种形态，不是对手；
+    /// - **数字否决**：锚词是数字串且同音字里有数字字 → 按数字续读
+    ///   （六十八 不读 六十吧）。
+    ///
+    /// **四条对称性**——首版两轮实测回归（13 例）的总根因：加分一旦在竞争
+    /// 路径之间不相等，末字这十几分就会反过来裁决别的东西。
+    /// 1. **不挂逐条前驱**：按 (前驱, 末字) 取证时，粗类缺格 / 剂量差让前缀
+    ///    竞争被改写（成功啦→呈贡啦、再说啦→在说啦）。前缀谁赢只该由前缀
+    ///    自己的词级证据决定，槽位加分只在末字的同音读法之间做裁决。
+    /// 2. **不走 P2 第三级回退**：双 miss 才补的证据，等于「语气词与前驱越
+    ///    没有词级证据、加分越多」（亏着呢→亏折呢：着呢 成词走二级拿不到，
+    ///    折呢 双 miss 拿到）。加分必须是独立于词级证据的加性项。
+    /// 3. **单字段与「以该字结尾的多字段」同锚同值**：只给单字段加分会偏向
+    ///    把语气词单独切出来的路径（排着呢 `[排][着呢]` → `[拍着][呢]`）；
+    ///    对手集合混进语气词自己时，「了|吗」被 `了吗` 成词否决而「了吗」
+    ///    不被否决（记住了吗 → 寄主了吗）。
+    /// 4. **不吸走整词**：末音节本该并入前字成词时（小|妈妈、秃子|尾巴），
+    ///    拆成「马|吗」「为|吧」的单字段拿到加分会压过整词（吸收守卫）。
+    pub(crate) fn final_slot_bonus<'a>(
+        &self,
+        anchor: &str,
+        particle: &str,
+        rivals: impl Iterator<Item = &'a str>,
+    ) -> i32 {
+        if !self.sfp_enabled.get() {
+            return 0;
+        }
+        debug_assert_eq!(particle.chars().count(), 1, "particle 必须是单字");
+        if !particle.chars().next().is_some_and(is_sfp_particle) {
+            return 0;
+        }
+        let Some(class) = self.grammar.word_class(anchor) else {
+            return 0;
+        };
+        if self.grammar.colloc_count_ns(SFP_NS, class, particle) == 0 {
+            let attested: u32 = SFP_PARTICLES
+                .iter()
+                .map(|p| self.grammar.colloc_count_ns(SFP_NS, class, p))
+                .sum();
+            if attested >= SFP_ATTESTED_MIN {
+                return 0;
+            }
+        }
+        let numeral_anchor =
+            !anchor.is_empty() && anchor.chars().all(|c| NUMERAL_CHARS.contains(c));
+        for r in rivals {
+            // 对手与锚词之间有词级实据：成词库词（我爸/吃辣）或种子 bigram
+            // （小马|妈，来自 小妈妈 的切分碎片）。首版曾因「成功|落」（成功落地
+            // 的碎片）误拦而去掉 bigram——那是不对称加分时代的问题；统一否决下
+            // 它只会「不加分」（保持原输出），不会改写前缀竞争。
+            let has_lexical_evidence = self.dict.collocation_freq(anchor, r, "").is_some()
+                || self.freq.seed_bigram_count_and_total(anchor, r).0 > 0;
+            let is_numeral = numeral_anchor && r.chars().count() == 1 && NUMERAL_CHARS.contains(r);
+            if has_lexical_evidence || is_numeral {
+                return 0;
+            }
+        }
+        SFP_BONUS
     }
 
     /// trigram 上下文总次数（P3 分母），带会话级缓存防同句重复 SQL。

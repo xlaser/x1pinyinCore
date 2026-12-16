@@ -26,7 +26,7 @@ use x1core::storage::Storage;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("用法: freq_rebuild <db_path> [--flatten-only | --skip-flatten | --hash-only | --normalize-journal]");
+        eprintln!("用法: freq_rebuild <db_path> [--flatten-only | --skip-flatten | --hash-only | --compact-indexes | --normalize-journal]");
         eprintln!("  db_path       要重算的 x1pinyin.db 路径（建议先在副本上验证）");
         eprintln!("  --flatten-only  跳过 compute_freq 重算，只压扁到 4 档（保留原始 freq 分级）");
         eprintln!("  --skip-flatten  重算 compute_freq 但不压扁，freq 保持真实值（50-9999，默认）");
@@ -34,6 +34,7 @@ fn main() {
             "  --hash-only     只更新 x1dict_sync_hash，不动 freq/用户表（外部数据变更场景用："
         );
         eprintln!("                  外部词库 freq 是映射值，compute_freq 无其字频数据会打成默认值，不能全量重算）");
+        eprintln!("  --compact-indexes  删除冗余拼音/首字母索引并 VACUUM（部署期体积优化）");
         eprintln!("  --normalize-journal  交付形态归一：WAL→DELETE + 清 -wal/-shm + 校验文件头");
         eprintln!("                  只读安装目录（Program Files/签名 bundle）里 WAL 库开库即失败（边车建不出）");
         std::process::exit(1);
@@ -52,6 +53,42 @@ fn main() {
     let skip_flatten = args.iter().any(|a| a == "--skip-flatten");
     let hash_only = args.iter().any(|a| a == "--hash-only");
     let normalize_journal = args.iter().any(|a| a == "--normalize-journal");
+    let compact_indexes = args.iter().any(|a| a == "--compact-indexes");
+
+    // --compact-indexes（体积优化）：删除冗余拼音/首字母索引并
+    // VACUUM。只在部署期显式执行，绝不在 Storage::open 做。
+    // idx_x1dict_initials 无查询消费者；idx_x1dict_pinyin 只有离线
+    // freq_promote 使用，已改一次性内存索引。保留 unique/freq 两个必要索引。
+    if compact_indexes {
+        let before = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+        match rusqlite::Connection::open(db_path) {
+            Ok(conn) => {
+                if let Err(e) = conn.execute_batch(
+                    "DROP INDEX IF EXISTS idx_x1dict_pinyin;
+                     DROP INDEX IF EXISTS idx_x1dict_initials;
+                     VACUUM;",
+                ) {
+                    eprintln!("❌ --compact-indexes: 索引压缩失败: {}", e);
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("❌ --compact-indexes: 打开失败: {}", e);
+                std::process::exit(1);
+            }
+        }
+        let after = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+        eprintln!(
+            "✅ --compact-indexes：{} 索引已压缩，{} → {} 字节（省 {}）",
+            db_path,
+            before,
+            after,
+            before.saturating_sub(after)
+        );
+        if !normalize_journal {
+            return;
+        }
+    }
 
     // --normalize-journal：种子交付形态归一——① wal_checkpoint(TRUNCATE) 把
     // WAL 已提交内容折进主文件（发货只带主文件，漏折 = 发货缺内容）

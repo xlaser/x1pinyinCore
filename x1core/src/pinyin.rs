@@ -87,6 +87,19 @@ pub fn is_valid_syllable_pub(s: &str) -> bool {
     VALID_SYLLABLES.binary_search(&s).is_ok()
 }
 
+/// 单字母辅音输入（b/p/m/f/n/...）是否应按「首字母前缀态」处理。
+///
+/// 单字母里只有 `a/e/o` 是用户会独立输入的完整音节（啊/哦/额）；其余字母一律
+/// 是声母前缀。`VALID_SYLLABLES` 里的叹词音节 `m`（呒/呣/姆）是历史包袱：
+/// 输入 `m` 本意几乎总是 ma/mei/ming...，若按完整音节走精确分层，精确桶只有
+/// 3 个生僻叹词字、常用 m 系字会被压成 ≤3 条紫词（案例：
+/// 输入 m 只出 6 个候选且生僻字在前）。查询路由与排序精确层统一用本函数把它
+/// 当首字母前缀，与 n/b/j 等输入路径一致（同 maybe_correct 的伪音节 m 例外）。
+pub fn is_lone_consonant_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 1 && b[0].is_ascii_alphabetic() && !matches!(b[0], b'a' | b'e' | b'i' | b'o' | b'u')
+}
+
 /// 双字母声母（zh/sh/ch）是否可能处于「全拼音节开头」。
 ///
 /// 语义：存在以 `prefix` 开头的有效音节 s，使 `input` 以 s 开头（zhongguo 的

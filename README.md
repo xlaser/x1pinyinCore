@@ -59,7 +59,7 @@ x1_engine_free(e);
 
 仓库内置一个小型单字词库（`x1core/assets/pinyin_dict.txt`，约 3000 条，编译进二进制），开箱即可构建与运行；纯逻辑测试不需要额外数据。
 
-完整种子词库（约 20.8 万词条，约 40MB SQLite 单文件）**经 Releases 独立分发**（源码仓库不含该文件）：
+完整种子词库（约 18 万词条，约 33MB SQLite 单文件）**经 Releases 独立分发**（源码仓库不含该文件）：
 
 - 从本仓库 [Releases](../../releases) 下载 `x1pinyin.db`，放到 `x1core/assets/x1pinyin.db`；
 - 新版种子含词性/搭配统计侧表（的/地/得语境、词级上下文、语法模板）；旧版种子缺侧表时语法排序层自动失效，其余功能不受影响；

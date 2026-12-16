@@ -10,14 +10,26 @@
 //! 运行：
 //! ```bash
 //! cargo test -p x1core --release eval_baseline -- --nocapture
-//! # 真冷启动（纯净种子，无用户运行时数据；pristine_seed.db 不入 git）：
+//! # 真冷启动（纯净种子，无用户运行时数据）：
+//! # 先准备 assets/eval/pristine_seed.db（不入 git）
 //! X1_EVAL_DB=x1core/assets/eval/pristine_seed.db cargo test -p x1core --release --lib eval_baseline -- --nocapture
 //! ```
-//! 人类可读摘要走 stderr，机器可读 JSON 固定写 `/tmp/x1_eval_baseline.json`。
-//! JSON 记录 git commit + DB 路径 / DB / 语料 sha256，确保对比时
+//! 评测集三档：`X1_EVAL_SET=core|ext|full`（默认 `full`）。
+//! `core` = 原 500 句（`sentences.tsv`，连续基线）；`ext` = 扩充集 6153 句
+//! （`sentences_ext.tsv`，口语对话为主、带冷热标注，见 `eval_ext.rs`）。
+//! 报告分层：按类目、按冷热桶（冷=相邻词对全未进种子 bigram，看纯算法能力）、
+//! 按长度桶，并单列 core 子集（与历史数字直接可比）。
+//! ext 与 core 分布不同，数字不可直接比；一切 A/B 须同集对照。
+//! 微型语法模型口径：线上 dict.db 旁有 `x1grammar.bin`，引擎
+//! 默认启用微型语法分；本评测的副本默认**不带**模型（历史口径）。报数 / 两臂
+//! 对比要对齐线上口径时必须设
+//! `X1_EVAL_GRAMMAR_MODEL=<仓库绝对路径>/x1core/assets/x1grammar.bin`
+//! （相对路径解析不到，复制失败直接 panic）。两种口径的数字不可互比。
+//! 人类可读摘要走 stderr，机器可读 JSON 固定写 `<系统临时目录>/x1_eval_baseline.json`。
+//! JSON 记录 git commit + DB 路径 / DB / 语料 sha256，确保版本对比时
 //! 知道语料与词库版本是否一致（改了 DB 或语料后旧基线不可直接比）。
 //!
-//! 教训：repo 种子可能已合并开发者运行时数据
+//! 教训：repo 种子会被构建流程合并开发者运行时数据
 //! （user_words/user_counts/context_snapshot），直接测得到的是"冷启动 +
 //! 开发者个人语言模型"的混合结果——真冷启动必须用纯净种子（X1_EVAL_DB）。
 //! 且若种子 freq 被意外损坏，单测全绿
@@ -25,6 +37,14 @@
 //!
 //! 本测试不 assert 任何阈值——基线是测量工具不是守门员，
 //! 任何排序/词库改动后都应能跑出报告（变好或变差都是有效信息）。
+//!
+//! **报数口径**：**合理的歧义完全允许**——只要符合
+//! 语法、有意义，就不能算错。语料第 5 列 `alts` 记录已审出的可接受替代读法
+//! （见 `eval_ext::Row::alts`）：本评测同时报告**严格 Top1**（命中语料原句，
+//! 连续基线）与**可接受 Top1**（期望句或任一替代读法）。引用差异时必须把
+//! 「真错」与「合法歧义」分开报，并且**不得为合法歧义加机制**（例：
+//! 「这个公式问题」→「这个共识问题」两读法都成立，只是后者不如前者贴合语境；
+//! G1 的负样本也已按同一口径标注，只保留不成立的读法）。
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -36,7 +56,7 @@ pub(crate) mod tests {
     const CORPUS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/eval/sentences.tsv");
     /// 种子 DB 路径（与 eval.rs cold_engine 一致）。
     const SEED_DB_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/x1pinyin.db");
-    /// JSON 输出路径（跨平台：系统临时目录，便于对比脚本读取）。
+    /// JSON 输出路径（跨平台：系统临时目录，便于跨版本对比脚本读取）。
     fn json_out() -> String {
         std::env::temp_dir()
             .join("x1_eval_baseline.json")
@@ -49,6 +69,12 @@ pub(crate) mod tests {
         category: String,
         input: String,
         expected: String,
+        /// 可接受替代读法（口径见 `eval_ext::Row::alts`）：命中任一即「不算错」。
+        alts: Vec<String>,
+        /// 冷热桶（仅扩充集带标注；core 为 None）。
+        heat: Option<crate::eval_ext::Heat>,
+        /// 是否来自原 500 句（core，连续基线）。
+        is_core: bool,
     }
 
     /// 单条用例的评测结果。
@@ -58,36 +84,65 @@ pub(crate) mod tests {
         expected: String,
         top1: String,
         hit1: bool,
+        /// 可接受 Top1：命中期望句或任一替代读法（合理歧义不算错）。
+        /// 严格 `hit1` 保持不变以维持历史基线可比性。
+        ok1: bool,
         hit3: bool,
         char_acc: f64,
         /// 错误归因：hit / rank_miss / dict_missing / partial / seg_fail。
         cause: &'static str,
+        heat: Option<crate::eval_ext::Heat>,
+        is_core: bool,
     }
 
     /// 解析 TSV 语料（# 开头注释、空行跳过；列：category\tinput\texpected\tnote?）。
     fn load_corpus() -> Vec<Case> {
         let text = std::fs::read_to_string(CORPUS_PATH)
             .unwrap_or_else(|e| panic!("语料读取失败 {}: {}", CORPUS_PATH, e));
-        let mut cases = Vec::new();
-        for (lineno, line) in text.lines().enumerate() {
-            let line = line.trim_end();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+        crate::eval_ext::parse_tsv(&text)
+            .into_iter()
+            .map(|r| Case {
+                category: r.category,
+                input: r.input,
+                expected: r.expected,
+                alts: r.alts,
+                heat: None,
+                is_core: true,
+            })
+            .collect()
+    }
+
+    /// 扩充集（`sentences_ext.tsv`）：口语对话为主，每句带冷热标注。
+    fn load_ext() -> Vec<Case> {
+        let text = std::fs::read_to_string(crate::eval_ext::EXT_PATH)
+            .unwrap_or_else(|e| panic!("扩充集读取失败 {}: {}", crate::eval_ext::EXT_PATH, e));
+        crate::eval_ext::parse_tsv(&text)
+            .into_iter()
+            .map(|r| Case {
+                heat: crate::eval_ext::Heat::parse(&r.note),
+                category: r.category,
+                input: r.input,
+                expected: r.expected,
+                alts: r.alts,
+                is_core: false,
+            })
+            .collect()
+    }
+
+    /// 评测集选择：`X1_EVAL_SET=core|ext|full`（默认 `full`）。
+    fn load_cases() -> (Vec<Case>, &'static str) {
+        let set = std::env::var("X1_EVAL_SET").unwrap_or_default();
+        let (cases, name) = match set.as_str() {
+            "core" => (load_corpus(), "core"),
+            "ext" => (load_ext(), "ext"),
+            "" | "full" => {
+                let mut c = load_corpus();
+                c.extend(load_ext());
+                (c, "full")
             }
-            let cols: Vec<&str> = line.split('\t').collect();
-            assert!(
-                cols.len() >= 3,
-                "语料第 {} 行列数不足（需 category/input/expected）: {:?}",
-                lineno + 1,
-                line
-            );
-            cases.push(Case {
-                category: cols[0].to_string(),
-                input: cols[1].to_string(),
-                expected: cols[2].to_string(),
-            });
-        }
-        cases
+            other => panic!("X1_EVAL_SET 取值非法 {other:?}（core | ext | full）"),
+        };
+        (cases, name)
     }
 
     /// 字符级 LCS 长度（句子短，O(n×m) DP 足够）。
@@ -121,7 +176,7 @@ pub(crate) mod tests {
     /// 返回被多字词（len≥2）覆盖的字符比例。单字兜底不计入覆盖。
     ///
     /// 用于 dict_missing 归因：覆盖率低说明期望句的内容词词库根本没有
-    /// （如「社恐」「内卷」），再好的切分排序也拼不出来。
+    /// （如「社恐」「内卷」），再好的切分排序也拼不出来（词库扩容的直接目标）。
     /// 反之覆盖率高但引擎没拼对，问题在切分/排序而非词库。
     ///
     /// 这比「相邻 2-gram 命中率」准确：2-gram 把「太棒了」的「然了」这类
@@ -178,8 +233,9 @@ pub(crate) mod tests {
 
     /// 冷启动引擎（与 eval.rs cold_engine 相同语义：种子 DB + 无用户历史）。
     ///
-    /// DB 路径可用环境变量 `X1_EVAL_DB` 覆盖（指向 assets/eval/pristine_seed.db
-    /// 测真冷启动，或指向变体 DB）。默认仍用 repo 种子，行为与之前一致。
+    /// DB 路径可用环境变量 `X1_EVAL_DB` 覆盖（评测变体扫描用：
+    /// 指向 assets/eval/pristine_seed.db 测真冷启动，或指向变体 DB）。
+    /// 默认仍用 repo 种子，行为与之前一致。
     fn eval_db_path() -> String {
         std::env::var("X1_EVAL_DB").unwrap_or_else(|_| SEED_DB_PATH.to_string())
     }
@@ -201,9 +257,8 @@ pub(crate) mod tests {
         static COPY: OnceLock<String> = OnceLock::new();
         COPY.get_or_init(|| {
             let src = eval_db_path();
-            // DB 副本（53MB 级）落项目 target/test-tmp（测试产物绝不进系统
-            // 临时目录）。JSON 结果文件仍走 temp_dir——那是与 sweep 脚本的
-            // 契约路径，见 test_tmp 模块文档。
+            // DB 副本（53MB 级）落项目 target/test-tmp（测试产物绝不进系统临时目录）。
+            // JSON 结果文件仍走 temp_dir——固定契约路径，见 test_tmp 模块文档。
             // 独立子目录（与 green_homophone 同款）：微型语法模型按
             // 「DB 同目录」发现，副本若落 test-tmp 顶层，A/B 暂存的 x1grammar.bin
             // 会被其它并行测试的顶层裸副本互见（污染对照组臂）。
@@ -226,14 +281,23 @@ pub(crate) mod tests {
             .is_ok();
             if copied {
                 // 微型语法模型按「DB 同目录」发现：
-                // 评测副本默认不带模型 = 引擎降级回退 legacy——A/B 验收微模型臂
+                // 评测副本默认不带模型 = 引擎降级回退 legacy——需要带模型对比时
                 // 必须显式带过去（X1_EVAL_GRAMMAR_MODEL 指向 x1grammar.bin），
                 // 与 green_homophone 的暂存同款；不设 env 的普通跑保持历史口径。
+                //
+                // 复制失败直接 panic：否则会静默继续，拿到的是不带
+                // 模型的降级数字，却会被拿去和带模型的基线相比（实测可差
+                // 97 句输出）。路径必须是绝对路径——测试进程工作目录是 x1core/，
+                // 仓库相对路径在这里解析不到。
                 if let Ok(src_model) = std::env::var("X1_EVAL_GRAMMAR_MODEL") {
                     let dst_model = dir.join("x1grammar.bin");
-                    if std::fs::copy(&src_model, &dst_model).is_ok() {
-                        eprintln!("[eval_baseline] 微型语法模型副本 → {}", dst_model.display());
-                    }
+                    std::fs::copy(&src_model, &dst_model).unwrap_or_else(|e| {
+                        panic!(
+                            "X1_EVAL_GRAMMAR_MODEL 复制失败（须用绝对路径）：{src_model} → {}：{e}",
+                            dst_model.display()
+                        )
+                    });
+                    eprintln!("[eval_baseline] 微型语法模型副本 → {}", dst_model.display());
                 }
                 eprintln!("[eval_baseline] 源 DB 只读副本 → {}", dst_str);
                 dst_str
@@ -255,8 +319,8 @@ pub(crate) mod tests {
                 Engine::new()
             }
         };
-        // 智能单词识别关闭：英文候选会挤占 Top1 位次，评测保持「纯中文
-        // 候选」口径——Top1 64.8% 基线连续可比。
+        // 智能单词识别关闭：英文候选会挤占 Top1 位次，
+        // 评测保持「纯中文候选」口径——Top1 64.8% 基线连续可比。
         engine.set_smart_word_zh_enabled(false);
         engine
     }
@@ -306,17 +370,19 @@ pub(crate) mod tests {
     struct CatStat {
         total: usize,
         hit1: usize,
+        /// 可接受 Top1（期望句或替代读法）——合理歧义不算错。
+        ok1: usize,
         hit3: usize,
         acc_sum: f64,
     }
 
     /// 整句正确率基线评测主入口。
     ///
-    /// 跑全部语料，输出 stderr 摘要 + /tmp/x1_eval_baseline.json。
+    /// 跑全部语料，输出 stderr 摘要 + 系统临时目录下的 x1_eval_baseline.json。
     /// 不 assert 阈值（见模块头注释），只保证「报告生成成功」。
     #[test]
     fn eval_baseline() {
-        let cases = load_corpus();
+        let (cases, eval_set) = load_cases();
         let engine = cold_engine();
         let started = std::time::Instant::now();
 
@@ -326,6 +392,7 @@ pub(crate) mod tests {
             let all_texts: Vec<String> = cands.iter().map(|c| c.text.as_ref().to_owned()).collect();
             let top1 = all_texts.first().cloned().unwrap_or_default();
             let hit1 = top1 == case.expected;
+            let ok1 = hit1 || case.alts.contains(&top1);
             let hit3 = all_texts.iter().take(3).any(|t| *t == case.expected);
             let acc = char_accuracy(&case.expected, &top1);
             let cause = if hit1 {
@@ -339,26 +406,46 @@ pub(crate) mod tests {
                 expected: case.expected.clone(),
                 top1,
                 hit1,
+                ok1,
                 hit3,
                 char_acc: acc,
                 cause,
+                heat: case.heat,
+                is_core: case.is_core,
             });
         }
 
         // ---- 聚合 ----
         let total = results.len();
         let hit1 = results.iter().filter(|r| r.hit1).count();
+        let ok1 = results.iter().filter(|r| r.ok1).count();
         let hit3 = results.iter().filter(|r| r.hit3).count();
         let acc_avg = results.iter().map(|r| r.char_acc).sum::<f64>() / total.max(1) as f64;
 
         let mut by_cat: BTreeMap<String, CatStat> = BTreeMap::new();
         let mut by_cause: BTreeMap<&str, usize> = BTreeMap::new();
+        // 冷热桶 / 长度桶 / core 子集（core 无冷热标注）。
+        let mut by_heat: BTreeMap<&'static str, CatStat> = BTreeMap::new();
+        let mut by_len: BTreeMap<&'static str, CatStat> = BTreeMap::new();
+        let mut core_stat = CatStat::default();
         for r in &results {
-            let s = by_cat.entry(r.category.clone()).or_default();
-            s.total += 1;
-            s.hit1 += r.hit1 as usize;
-            s.hit3 += r.hit3 as usize;
-            s.acc_sum += r.char_acc;
+            let add = |s: &mut CatStat| {
+                s.total += 1;
+                s.hit1 += r.hit1 as usize;
+                s.ok1 += r.ok1 as usize;
+                s.hit3 += r.hit3 as usize;
+                s.acc_sum += r.char_acc;
+            };
+            add(by_cat.entry(r.category.clone()).or_default());
+            if let Some(h) = r.heat {
+                add(by_heat.entry(h.label()).or_default());
+            }
+            add(by_len
+                .entry(crate::eval_ext::length_bucket(&r.expected))
+                .or_default());
+            if r.is_core {
+                add(&mut core_stat);
+            }
             if !r.hit1 {
                 *by_cause.entry(r.cause).or_insert(0) += 1;
             }
@@ -367,14 +454,20 @@ pub(crate) mod tests {
         // ---- stderr 人类可读摘要 ----
         eprintln!("\n========== 整句正确率基线 ==========");
         eprintln!(
-            "Top1: {}/{} ({:.1}%)   Top3: {}/{} ({:.1}%)   字级准确率均值: {:.1}%",
+            "Top1: {}/{} ({:.1}%)   可接受Top1（含合法歧义替代）: {}/{} ({:.1}%)   Top3: {}/{} ({:.1}%)   字级准确率均值: {:.1}%",
             hit1,
             total,
             hit1 as f64 * 100.0 / total as f64,
+            ok1,
+            total,
+            ok1 as f64 * 100.0 / total as f64,
             hit3,
             total,
             hit3 as f64 * 100.0 / total as f64,
             acc_avg * 100.0
+        );
+        eprintln!(
+            "  口径：严格 Top1 只衡量是否命中语料原句；可接受 Top1 = 期望句或语料标注的替代读法（合理歧义不算错）"
         );
         eprintln!("---------- 分类明细 ----------");
         for (cat, s) in &by_cat {
@@ -388,6 +481,40 @@ pub(crate) mod tests {
                 s.total,
                 s.hit3 as f64 * 100.0 / s.total as f64,
                 s.acc_sum * 100.0 / s.total as f64
+            );
+        }
+        let rate = |hit: usize, n: usize| hit as f64 * 100.0 / n.max(1) as f64;
+        let print_stat = |title: &str, m: &BTreeMap<&str, CatStat>| {
+            eprintln!("---------- {title} ----------");
+            for (k, st) in m {
+                eprintln!(
+                    "  {:<9} Top1 {:>4}/{:<4} ({:>5.1}%)  可接受 {:>4}  Top3 {:>4}  字准 {:.1}%",
+                    k,
+                    st.hit1,
+                    st.total,
+                    rate(st.hit1, st.total),
+                    st.ok1,
+                    st.hit3,
+                    st.acc_sum * 100.0 / st.total.max(1) as f64
+                );
+            }
+        };
+        print_stat("冷热桶（扩充集：冷=相邻词对全未进种子 bigram）", &by_heat);
+        print_stat("长度桶（按期望句字数）", &by_len);
+        if eval_set == "full" {
+            eprintln!("---------- core 子集（原 500 句，连续基线）----------");
+            eprintln!(
+                "  Top1: {}/{} ({:.1}%)   可接受Top1: {}/{} ({:.1}%)   Top3: {}/{} ({:.1}%)   字准 {:.1}%",
+                core_stat.hit1,
+                core_stat.total,
+                rate(core_stat.hit1, core_stat.total),
+                core_stat.ok1,
+                core_stat.total,
+                rate(core_stat.ok1, core_stat.total),
+                core_stat.hit3,
+                core_stat.total,
+                rate(core_stat.hit3, core_stat.total),
+                core_stat.acc_sum * 100.0 / core_stat.total.max(1) as f64
             );
         }
         eprintln!(
@@ -423,7 +550,7 @@ pub(crate) mod tests {
         let mut json = String::with_capacity(64 * 1024);
         let _ = writeln!(
             json,
-            "{{\n  \"version\": 1,\n  \"git_commit\": \"{}\",\n  \"db_path\": \"{}\",\n  \"seed_db_sha256\": \"{}\",\n  \"corpus_sha256\": \"{}\",\n  \"elapsed_ms\": {},",
+            "{{\n  \"version\": 2,\n  \"git_commit\": \"{}\",\n  \"db_path\": \"{}\",\n  \"seed_db_sha256\": \"{}\",\n  \"corpus_sha256\": \"{}\",\n  \"elapsed_ms\": {},",
             json_escape(&git_commit()),
             json_escape(&eval_db_path()),
             json_escape(&sha256_of(&eval_db_path())),
@@ -432,10 +559,13 @@ pub(crate) mod tests {
         );
         let _ = writeln!(
             json,
-            "  \"total\": {},\n  \"top1\": {{\"hits\": {}, \"rate\": {:.4}}},\n  \"top3\": {{\"hits\": {}, \"rate\": {:.4}}},\n  \"char_accuracy_avg\": {:.4},",
+            "  \"total\": {},\n  \"eval_set\": \"{}\",\n  \"top1\": {{\"hits\": {}, \"rate\": {:.4}}},\n  \"acceptable_top1\": {{\"hits\": {}, \"rate\": {:.4}}},\n  \"top3\": {{\"hits\": {}, \"rate\": {:.4}}},\n  \"char_accuracy_avg\": {:.4},",
             total,
+            json_escape(eval_set),
             hit1,
             hit1 as f64 / total as f64,
+            ok1,
+            ok1 as f64 / total as f64,
             hit3,
             hit3 as f64 / total as f64,
             acc_avg
@@ -444,13 +574,15 @@ pub(crate) mod tests {
         for (i, (cat, s)) in by_cat.iter().enumerate() {
             let _ = write!(
                 json,
-                "{}\"{}\": {{\"total\": {}, \"top1\": {}, \"top3\": {}, \"top1_rate\": {:.4}, \"top3_rate\": {:.4}, \"char_acc\": {:.4}}}",
+                "{}\"{}\": {{\"total\": {}, \"top1\": {}, \"ok1\": {}, \"top3\": {}, \"top1_rate\": {:.4}, \"ok1_rate\": {:.4}, \"top3_rate\": {:.4}, \"char_acc\": {:.4}}}",
                 if i == 0 { "" } else { ", " },
                 json_escape(cat),
                 s.total,
                 s.hit1,
+                s.ok1,
                 s.hit3,
                 s.hit1 as f64 / s.total as f64,
+                s.ok1 as f64 / s.total as f64,
                 s.hit3 as f64 / s.total as f64,
                 s.acc_sum / s.total as f64
             );
@@ -465,19 +597,59 @@ pub(crate) mod tests {
                 n
             );
         }
-        json.push_str("},\n  \"cases\": [\n");
+        // 关闭 attribution 对象，再接分层对象（只增字段，既有键不变）。
+        json.push('}');
+        let write_stat = |json: &mut String, key: &str, m: &BTreeMap<&str, CatStat>| {
+            json.push_str(&format!(",\n  \"{key}\": {{"));
+            for (i, (k, st)) in m.iter().enumerate() {
+                let _ = write!(
+                    json,
+                    "{}\"{}\": {{\"total\": {}, \"top1\": {}, \"ok1\": {}, \"top3\": {}, \"top1_rate\": {:.4}, \"ok1_rate\": {:.4}, \"top3_rate\": {:.4}, \"char_acc\": {:.4}}}",
+                    if i == 0 { "" } else { ", " },
+                    json_escape(k),
+                    st.total,
+                    st.hit1,
+                    st.ok1,
+                    st.hit3,
+                    st.hit1 as f64 / st.total.max(1) as f64,
+                    st.ok1 as f64 / st.total.max(1) as f64,
+                    st.hit3 as f64 / st.total.max(1) as f64,
+                    st.acc_sum / st.total.max(1) as f64
+                );
+            }
+            json.push('}');
+        };
+        write_stat(&mut json, "by_heat", &by_heat);
+        write_stat(&mut json, "by_length", &by_len);
+        let _ = write!(
+            json,
+                ",\n  \"core_subset\": {{\"total\": {}, \"top1\": {}, \"ok1\": {}, \"top3\": {}, \"top1_rate\": {:.4}, \"ok1_rate\": {:.4}, \"top3_rate\": {:.4}, \"char_acc\": {:.4}}}",
+            core_stat.total,
+            core_stat.hit1,
+            core_stat.ok1,
+            core_stat.hit3,
+            core_stat.hit1 as f64 / core_stat.total.max(1) as f64,
+            core_stat.ok1 as f64 / core_stat.total.max(1) as f64,
+            core_stat.hit3 as f64 / core_stat.total.max(1) as f64,
+            core_stat.acc_sum / core_stat.total.max(1) as f64
+        );
+        json.push_str(",\n  \"cases\": [\n");
         for (i, r) in results.iter().enumerate() {
             let _ = writeln!(
                 json,
-                "    {{\"category\": \"{}\", \"input\": \"{}\", \"expected\": \"{}\", \"top1\": \"{}\", \"hit1\": {}, \"hit3\": {}, \"char_acc\": {:.4}, \"cause\": \"{}\"}}{}",
+                "    {{\"category\": \"{}\", \"input\": \"{}\", \"expected\": \"{}\", \"top1\": \"{}\", \"hit1\": {}, \"ok1\": {}, \"hit3\": {}, \"char_acc\": {:.4}, \"cause\": \"{}\", \"heat\": {}}}{}",
                 json_escape(&r.category),
                 json_escape(&r.input),
                 json_escape(&r.expected),
                 json_escape(&r.top1),
                 r.hit1,
+                r.ok1,
                 r.hit3,
                 r.char_acc,
                 r.cause,
+                r.heat
+                    .map(|h| format!("\"{}\"", h.label()))
+                    .unwrap_or_else(|| "null".into()),
                 if i + 1 == results.len() { "" } else { "," }
             );
         }
@@ -492,9 +664,16 @@ pub(crate) mod tests {
     ///
     /// ① 预期句不得是词库真词：扩词库后原句"白送"（词库直出而非整句拼接），
     ///    评测数字虚高且不稳定；② 语料条目（input+expected）不得重复。
+    ///
+    /// 同时查种子的 `user_words`：评测引擎把这张表当用户词加载，句子在里面
+    /// 同样是直出（实测「干不干」从 x1dict_words 移除后仍命中，靠的就是它）。合并门槛
+    /// 降到 1 次后用户日常就会打到评测句，构建合并时同口径剔除，
+    /// 本测试是回归守护。
     #[test]
     fn test_corpus_sentences_not_in_dict() {
-        let cases = load_corpus();
+        // 同时守护扩充集（sentences_ext.tsv）。
+        let mut cases = load_corpus();
+        cases.extend(load_ext());
         let conn = rusqlite::Connection::open_with_flags(
             SEED_DB_PATH,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -502,20 +681,39 @@ pub(crate) mod tests {
         .unwrap_or_else(|e| panic!("打开种子 DB 失败 {}: {}", SEED_DB_PATH, e));
         let mut offenders = Vec::new();
         for c in &cases {
-            let hit: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM x1dict_words WHERE simplified = ?1",
-                    rusqlite::params![c.expected],
-                    |row| row.get(0),
-                )
-                .unwrap_or(0);
-            if hit > 0 {
-                offenders.push(format!("「{}」({})", c.expected, c.input));
+            // 只查**预期句**：严格 Top1 若被词库整句直出，就是白送。
+            // 替代读法（alts）不再查——「片段、不同义但语法
+            // 成立的读法都算可接受」，这些 alt 本身是词库词（值得/对不起/冷）
+            // 不影响它作为合法读法的资格；可接受口径衡量的是「读法是否成立」，
+            // 不是「是否由组句器拼出」。
+            for cand in std::iter::once(&c.expected) {
+                let in_dict: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM x1dict_words WHERE simplified = ?1",
+                        rusqlite::params![cand],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                let in_user_words: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM user_words WHERE text = ?1",
+                        rusqlite::params![cand],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                if in_dict > 0 || in_user_words > 0 {
+                    let where_ = if in_dict > 0 {
+                        "x1dict_words"
+                    } else {
+                        "user_words"
+                    };
+                    offenders.push(format!("「{}」({}) 在 {}", cand, c.input, where_));
+                }
             }
         }
         assert!(
             offenders.is_empty(),
-            "以下 {} 条语料预期句是词库真词（句子进库会让评测虚高，请改写句子）:\n{}",
+            "以下 {} 条语料预期句在种子里（句子进库会让评测虚高；请从种子词库中剔除）:\n{}",
             offenders.len(),
             offenders.join("\n")
         );
@@ -524,7 +722,9 @@ pub(crate) mod tests {
     /// 语料条目不得重复（input+expected 唯一）。
     #[test]
     fn test_corpus_no_duplicates() {
-        let cases = load_corpus();
+        // 同时守护扩充集（sentences_ext.tsv）。
+        let mut cases = load_corpus();
+        cases.extend(load_ext());
         let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
         let mut dups = Vec::new();
         for c in &cases {
@@ -541,17 +741,19 @@ pub(crate) mod tests {
     /// 即存在一种切分，把 expected 切成若干词库词条（含单字），各词条拼音
     /// 连写恰好等于 input。违反此不变量的条目**任何算法都无法答对**（要么
     /// 输入漏了音节，要么期望句多字/错字），计入 Top1 分母只会压低评测数字、
-    /// 掩盖真实改进——同属"语料纪律"的评测可信度守护。
+    /// 掩盖真实改进——属于评测可信度守护。
     ///
-    /// 典型违规形态：input 侧漏字母/漏音节（nixianmangma→你现在忙吗 少 zai）、
-    /// 期望句多字（你现在在哪里 多一个「在」）、音近错打（benben→版本 应为
-    /// banben）等——期望句是标注真值，一律修正 input 侧。
+    /// 曾查出并修正 21 条（4.2%）：input 侧漏字母/漏音节
+    /// （nixianmangma→你现在忙吗 少 zai）、期望句多字（你现在在哪里 多一个「在」）、
+    /// 音近错打（benben→版本 应为 banben）等，全部按 input 侧修正（期望句是标注真值）。
     ///
     /// 该检查是**冷启动视角**（只查种子词库，不含用户词）——语料本身按
-    /// 冷启动设计，用户词只在个人评测回放里出现。
+    /// 冷启动设计（原则 2），用户词只在个人评测回放里出现。
     #[test]
     fn test_corpus_input_derivable_from_expected() {
-        let cases = load_corpus();
+        // 同时守护扩充集（sentences_ext.tsv）。
+        let mut cases = load_corpus();
+        cases.extend(load_ext());
         let conn = rusqlite::Connection::open_with_flags(
             SEED_DB_PATH,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

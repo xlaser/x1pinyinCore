@@ -173,7 +173,7 @@ pub unsafe extern "C" fn x1_engine_export_user_dict(ptr: *const X1Engine) -> *mu
 /// # Arguments
 /// * `merge` — 1 表示合并（频率累加），0 表示覆盖
 /// # Returns
-/// 成功导入的条目数，-1 表示失败
+/// 成功导入的条目数；-1 表示其他失败；-2 表示超过用户词库上限，整份拒绝、一条都没写
 #[no_mangle]
 pub unsafe extern "C" fn x1_engine_import_user_dict(
     ptr: *mut X1Engine,
@@ -191,6 +191,8 @@ pub unsafe extern "C" fn x1_engine_import_user_dict(
     guard("import_user_dict", -1, || {
         match engine.import_user_dict_tsv(tsv_str, merge != 0) {
             Ok(n) => n as i32,
+            // -2 = 超过用户词库上限，整份拒绝（调用方提示改用扩展词库）
+            Err(crate::engine::dict_admin::ImportUserDictError::LimitExceeded { .. }) => -2,
             Err(_) => -1,
         }
     })
